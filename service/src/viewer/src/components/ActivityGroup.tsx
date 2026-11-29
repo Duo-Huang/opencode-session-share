@@ -36,7 +36,7 @@ export function ActivityGroup(props: {
           <Show when={props.block.tools > 0}>
             <TerminalIcon />
           </Show>
-          <span>{label()}</span>
+          <span class="activity-text">{label()}</span>
           <Show when={props.block.durationMs > 0}>
             <span class="activity-duration">{formatDuration(props.block.durationMs)}</span>
           </Show>
