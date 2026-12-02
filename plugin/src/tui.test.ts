@@ -100,6 +100,81 @@ describe("TUI share commands", () => {
     ])
   })
 
+  test("retries /share after a transient rpc.unavailable", async () => {
+    const originalRpc = context.client.rpc
+    let preparations = 0
+    ;(context.client as any).rpc = () => ({
+      async prepareShare() {
+        preparations++
+        if (preparations === 1) {
+          throw { type: "rpc.unavailable", message: "RPC is unavailable" }
+        }
+        return {
+          consentRequired: false,
+          share: {
+            id: "share_1",
+            url: "https://example.test/s/share_1",
+            expiresAt: Date.now() + 1000,
+          },
+        }
+      },
+      async share() {
+        throw new Error("share should not be called")
+      },
+      async unshare() {
+        throw new Error("unshare should not be called")
+      },
+    })
+
+    try {
+      ;(plugin as any).setup(context)
+      const share = commands.find((command) => command.id === "opencode-session-share.share")
+      await share!.run()
+
+      expect(preparations).toBe(2)
+      expect(toasts).toEqual([
+        { message: "Share URL copied to clipboard!", variant: "success" },
+      ])
+    } finally {
+      ;(context.client as any).rpc = originalRpc
+    }
+  })
+
+  test("retries /unshare after a transient rpc.unavailable", async () => {
+    const originalRpc = context.client.rpc
+    let unshares = 0
+    ;(context.client as any).rpc = () => ({
+      async prepareShare() {
+        throw new Error("prepareShare should not be called")
+      },
+      async share() {
+        throw new Error("share should not be called")
+      },
+      async unshare() {
+        unshares++
+        if (unshares === 1) {
+          throw { type: "rpc.unavailable", message: "RPC is unavailable" }
+        }
+        return { revoked: true }
+      },
+    })
+
+    try {
+      ;(plugin as any).setup(context)
+      const unshare = commands.find(
+        (command) => command.id === "opencode-session-share.unshare",
+      )
+      await unshare!.run()
+
+      expect(unshares).toBe(2)
+      expect(toasts).toEqual([
+        { message: "Session unshared successfully", variant: "success" },
+      ])
+    } finally {
+      ;(context.client as any).rpc = originalRpc
+    }
+  })
+
   test("unshares with the success toast", async () => {
     ;(plugin as any).setup(context)
     const unshare = commands.find((command) => command.id === "opencode-session-share.unshare")

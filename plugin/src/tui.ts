@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { spawn } from "node:child_process"
-import { retryOnce } from "./retry"
+import { retryRpc } from "./retry"
 import { SessionShareRpc } from "./rpc"
 
 type Prepared = {
@@ -77,7 +77,7 @@ export default Plugin.define({
             try {
               const rpc = context.client.rpc(SessionShareRpc)
               // OpenCode briefly unregisters plugin RPC while reloading plugins.
-              const prepared = (await retryOnce(() =>
+              const prepared = (await retryRpc(() =>
                 rpc.prepareShare({ sessionID }),
               )) as Prepared
               if (prepared.share) {
@@ -95,7 +95,9 @@ export default Plugin.define({
                 if (ok !== true) return
               }
 
-              const shared = (await rpc.share({ sessionID, consent: true })) as Shared
+              const shared = (await retryRpc(() =>
+                rpc.share({ sessionID, consent: true }),
+              )) as Shared
               await copyAndToast(context, shared.url)
             } catch (error) {
               context.ui.toast.show({
@@ -119,7 +121,9 @@ export default Plugin.define({
             }
 
             try {
-              await context.client.rpc(SessionShareRpc).unshare({ sessionID })
+              await retryRpc(() =>
+                context.client.rpc(SessionShareRpc).unshare({ sessionID }),
+              )
               context.ui.toast.show({ message: "Session unshared successfully", variant: "success" })
             } catch (error) {
               context.ui.toast.show({
