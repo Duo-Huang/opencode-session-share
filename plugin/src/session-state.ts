@@ -43,9 +43,7 @@ export function sessionMarker(time: SessionTime | undefined): number | undefined
 export function needsCatchUp(
   lastSynced: number | undefined,
   marker: number | undefined,
-  running: boolean | undefined,
 ): boolean {
-  if (running === true) return false
   if (marker === undefined) return false
   return lastSynced === undefined || marker > lastSynced
 }

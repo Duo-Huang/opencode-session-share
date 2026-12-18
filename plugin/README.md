@@ -63,12 +63,12 @@ Then run `/reload`, or `opencode service restart` if the TUI did not pick it up.
 
 `opencode plugin update` updates the installed npm package but does **not** modify `options` in `opencode.jsonc`. Your endpoint, keyId, and key stay as configured.
 
-v0.3.8 retries the transient `rpc.unavailable` error with a 300/700/1500/3000ms backoff, covering `/share` and `/unshare` while OpenCode reloads plugin RPC. Other errors still fail immediately. This is a plugin-only release; it requires service API version 3 and does not change the service image.
+v0.3.9 sends `/share` and `/unshare` RPCs to the session's OpenCode location, so live events and catch-up stay attached to the right location even when the server default location differs. The 60-second catch-up now reconciles active turns too, not only idle sessions. This is a plugin-only release; it requires service API version 3 and does not change the service image.
 
 If you pin an exact version:
 
 ```jsonc
-"package": "opencode-session-share-plugin@0.3.8"
+"package": "opencode-session-share-plugin@0.3.9"
 ```
 
 `opencode plugin update` skips it. Change the version manually to upgrade.

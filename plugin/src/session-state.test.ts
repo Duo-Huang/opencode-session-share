@@ -36,11 +36,10 @@ describe("session clock helpers", () => {
     expect(persistedRunning({ idle: 200 })).toBeUndefined()
   })
 
-  test("catches up only when idle and newer than the last sync", () => {
-    expect(needsCatchUp(undefined, 100, false)).toBe(true)
-    expect(needsCatchUp(100, 100, false)).toBe(false)
-    expect(needsCatchUp(100, 101, undefined)).toBe(true)
-    expect(needsCatchUp(100, 101, true)).toBe(false)
-    expect(needsCatchUp(100, undefined, false)).toBe(false)
+  test("catches up when the marker is newer than the last sync", () => {
+    expect(needsCatchUp(undefined, 100)).toBe(true)
+    expect(needsCatchUp(100, 100)).toBe(false)
+    expect(needsCatchUp(100, 101)).toBe(true)
+    expect(needsCatchUp(100, undefined)).toBe(false)
   })
 })
