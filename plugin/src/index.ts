@@ -321,8 +321,9 @@ export default Plugin.define({
       state.timer.unref?.()
     }
 
-    // Safety net for a missed or half-open OpenCode event stream. Only idle
-    // sessions are checked so normal streaming stays entirely event-driven.
+    // Safety net for a missed or half-open OpenCode event stream. Normal
+    // streaming stays event-driven; when the marker advances without a sync,
+    // the timer reconciles both idle and still-running sessions.
     const catchUp = async () => {
       if (stopped || catchUpRunning) return
       catchUpRunning = true
@@ -337,7 +338,7 @@ export default Plugin.define({
 
           const time = sessionTime(info)
           const marker = sessionMarker(time)
-          if (needsCatchUp(state.lastSyncedMarker, marker, persistedRunning(time))) {
+          if (needsCatchUp(state.lastSyncedMarker, marker)) {
             console.info("session-share catch-up", {
               sessionID,
               marker,

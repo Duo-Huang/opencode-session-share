@@ -55,6 +55,14 @@ function currentSessionID(context: any): string | undefined {
   return route?.type === "session" ? route.sessionID : undefined
 }
 
+function rpcOptions(context: any, sessionID: string) {
+  const directory =
+    context.data?.session?.get?.(sessionID)?.location?.directory ?? context.location?.directory
+  return typeof directory === "string" && directory
+    ? { location: { directory } }
+    : undefined
+}
+
 export default Plugin.define({
   id: "opencode-session-share.tui",
   setup(context) {
@@ -76,9 +84,12 @@ export default Plugin.define({
 
             try {
               const rpc = context.client.rpc(SessionShareRpc)
+              // RPCs without a location run in the server's default location,
+              // where the plugin instance cannot see this session's events.
+              const options = rpcOptions(context, sessionID)
               // OpenCode briefly unregisters plugin RPC while reloading plugins.
               const prepared = (await retryRpc(() =>
-                rpc.prepareShare({ sessionID }),
+                rpc.prepareShare({ sessionID }, options),
               )) as Prepared
               if (prepared.share) {
                 await copyAndToast(context, prepared.share.url)
@@ -96,7 +107,7 @@ export default Plugin.define({
               }
 
               const shared = (await retryRpc(() =>
-                rpc.share({ sessionID, consent: true }),
+                rpc.share({ sessionID, consent: true }, options),
               )) as Shared
               await copyAndToast(context, shared.url)
             } catch (error) {
@@ -121,8 +132,9 @@ export default Plugin.define({
             }
 
             try {
+              const options = rpcOptions(context, sessionID)
               await retryRpc(() =>
-                context.client.rpc(SessionShareRpc).unshare({ sessionID }),
+                context.client.rpc(SessionShareRpc).unshare({ sessionID }, options),
               )
               context.ui.toast.show({ message: "Session unshared successfully", variant: "success" })
             } catch (error) {
