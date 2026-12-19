@@ -4,7 +4,7 @@ TUI commands for sharing an OpenCode session through a self-hosted [OpenCode Ses
 
 ## Requirements
 
-- **OpenCode v2 only.** This plugin uses the OpenCode v2 server, TUI, and RPC plugin APIs.
+- **OpenCode v2 only.** This plugin uses the OpenCode v2 server, TUI, and RPC plugin APIs. Tested with OpenCode v2.6.4.
 - **TUI only.** `/share` and `/unshare` are not available in the Desktop/Web app composer yet.
 - OpenCode runs plugins with Bun.
 - A running OpenCode Session Share service.
