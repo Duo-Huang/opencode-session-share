@@ -22,6 +22,7 @@ import {
   hasAfter,
   hasBefore,
   hasUnloadedGaps,
+  hasVisibleAfter,
   modelLabels,
   toShareView,
 } from "../lib/share-view"
@@ -50,6 +51,7 @@ export function useShare(id: string, options: { getAnchorId: () => string }) {
   const [showBottom, setShowBottom] = createSignal(false)
   const [loadingPage, setLoadingPage] = createSignal(false)
   const [loadingTail, setLoadingTail] = createSignal(false)
+  const [followingTail, setFollowingTail] = createSignal(false)
   const [newMessages, setNewMessages] = createSignal(false)
   const [scrollTick, setScrollTick] = createSignal(0)
   const [scrollDirection, setScrollDirection] = createSignal<"up" | "down">("down")
@@ -81,6 +83,7 @@ export function useShare(id: string, options: { getAnchorId: () => string }) {
     ++pageRequest
     setLoadingPage(false)
     setLoadingTail(false)
+    setFollowingTail(false)
   }
 
   const applyTrim = (current: ShareView, meta: Partial<ShareMeta>, total: number) => {
@@ -106,7 +109,7 @@ export function useShare(id: string, options: { getAnchorId: () => string }) {
   }
 
   const handleAppend = (current: ShareView) => {
-    if (!isNearBottom(240) || hasAfter(current)) {
+    if (!isNearBottom(240) || (hasAfter(current) && !followingTail())) {
       setNewMessages(true)
       return
     }
@@ -142,10 +145,14 @@ export function useShare(id: string, options: { getAnchorId: () => string }) {
     const onlyInitialRange = current.ranges.length === 1 && current.ranges[0].start === 0
     // Keep the initial window fresh for streaming content, matching the old
     // single-window behavior. Once the reader has jumped, historical ranges
-    // stay put and only metadata is refreshed.
+    // stay put and only metadata is refreshed. If the new tail no longer fits
+    // in that window, use the append path so following stays flicker-free.
     if (onlyInitialRange && data.page.start === 0 && current.ranges[0].end <= data.page.end) {
-      setView(toShareView(data))
-      return
+      const next = toShareView(data)
+      if (!hasAfter(next) || hasAfter(current)) {
+        setView(next)
+        return
+      }
     }
 
     setView({
@@ -349,12 +356,20 @@ export function useShare(id: string, options: { getAnchorId: () => string }) {
     if (!current || !last || loadingPage() || (!force && !hasAfter(current))) return
     const follow = force && isNearBottom(240)
     const request = ++pageRequest
+    if (follow) setFollowingTail(true)
     setLoadingPage(true)
     try {
-      const data = await fetchPage({ start: last.end })
-      if (request !== pageRequest) return
-      insertPage(data)
-      setNewMessages(false)
+      let cursor = last.end
+      while (true) {
+        const data = await fetchPage({ start: cursor })
+        if (request !== pageRequest) return
+        insertPage(data)
+        setNewMessages(false)
+        if (!follow) break
+        const updated = view()
+        if (!updated || !hasAfter(updated) || data.page.end <= cursor) break
+        cursor = data.page.end
+      }
       if (follow) {
         queueMicrotask(() => {
           requestAnimationFrame(() => {
@@ -371,6 +386,7 @@ export function useShare(id: string, options: { getAnchorId: () => string }) {
       // The scroll sentinel will retry on the next scroll.
     } finally {
       if (request === pageRequest) setLoadingPage(false)
+      if (follow) setFollowingTail(false)
     }
   }
 
@@ -517,6 +533,7 @@ export function useShare(id: string, options: { getAnchorId: () => string }) {
     ++pageRequest
     setLoadingPage(false)
     setLoadingTail(false)
+    setFollowingTail(false)
     setView(null)
     setStatus("revoked")
     socket?.close()
@@ -899,12 +916,12 @@ export function useShare(id: string, options: { getAnchorId: () => string }) {
 
   const canLoadAfter = createMemo(() => {
     const current = view()
-    return !!current && hasAfter(current)
+    return !!current && hasVisibleAfter(current, followingTail())
   })
 
   const lastTextId = createMemo(() => {
     const current = view()
-    if (!current || hasAfter(current)) return ""
+    if (!current || canLoadAfter()) return ""
     const lastRange = current.ranges.at(-1)
     if (!lastRange) return ""
     for (let index = lastRange.end - 1; index >= lastRange.start; index--) {
@@ -934,6 +951,7 @@ export function useShare(id: string, options: { getAnchorId: () => string }) {
     lastTextId,
     canLoadBefore,
     canLoadAfter,
+    hasAfter: canLoadAfter,
     loadingPage,
     loadingTail,
     newMessages,
