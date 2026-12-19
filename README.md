@@ -8,7 +8,7 @@ Share an OpenCode v2 session through a self-hosted, read-only web page.
 
 > **Requirements**
 >
-> - **OpenCode v2 only.** This plugin uses the OpenCode v2 server, TUI, and RPC plugin APIs.
+> - **OpenCode v2 only.** This plugin uses the OpenCode v2 server, TUI, and RPC plugin APIs. Tested with OpenCode v2.6.4.
 > - **TUI only.** `/share` and `/unshare` are not available in the Desktop/Web app composer yet.
 > - **A self-hosted service is required.** This repository does not provide a hosted service.
 
