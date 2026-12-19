@@ -1,7 +1,7 @@
 import { Show } from "solid-js"
 import { Key } from "@solid-primitives/keyed"
 import type { ShareView, TurnItem } from "../lib/types"
-import { hasAfter, hasBefore } from "../lib/share-view"
+import { hasBefore } from "../lib/share-view"
 import { AssistantTurn } from "./AssistantTurn"
 import { AssistantWorking } from "./AssistantWorking"
 import { MessageGap } from "./MessageGap"
@@ -14,6 +14,7 @@ export function Timeline(props: {
   view: ShareView | null
   turns: TurnItem[]
   lastTextId: string
+  hasAfter: boolean
   loadingPage: boolean
   scrollDirection: "up" | "down"
   onLoadPrevious: () => void
@@ -77,7 +78,7 @@ export function Timeline(props: {
                         shareId={view().id}
                         lastTextId={props.lastTextId}
                         running={
-                          view().session.running === true && !hasAfter(view()) && isLast()
+                          view().session.running === true && !props.hasAfter && isLast()
                         }
                       />
                     </div>
@@ -108,12 +109,12 @@ export function Timeline(props: {
             when={
               view().session.running === true &&
               props.turns.at(-1)?.kind !== "assistant" &&
-              !hasAfter(view())
+              !props.hasAfter
             }
           >
             <AssistantWorking label="Waiting for the assistant…" />
           </Show>
-          <Show when={hasAfter(view())}>
+          <Show when={props.hasAfter}>
             <div class="load-edge load-after">
               <button type="button" disabled={props.loadingPage} onClick={props.onLoadNext}>
                 {props.loadingPage ? "Loading…" : "Load more messages"}

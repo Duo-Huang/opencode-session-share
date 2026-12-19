@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { LoadedRange } from "../view-state"
-import { hasUnloadedGaps } from "./share-view"
+import { hasAfter, hasUnloadedGaps, hasVisibleAfter } from "./share-view"
 import type { ShareView } from "./types"
 
 function ranges(...items: Array<[number, number]>): LoadedRange[] {
@@ -28,5 +28,16 @@ describe("hasUnloadedGaps", () => {
   test("ignores single and empty range lists", () => {
     expect(hasUnloadedGaps(view([5, 10]))).toBe(false)
     expect(hasUnloadedGaps(view())).toBe(false)
+  })
+})
+
+describe("hasVisibleAfter", () => {
+  test("hides the transient tail gap while a live append is loading", () => {
+    const current = { ...view([0, 10]), total: 11 }
+
+    expect(hasAfter(current)).toBe(true)
+    expect(hasVisibleAfter(current, false)).toBe(true)
+    expect(hasVisibleAfter(current, true)).toBe(false)
+    expect(hasVisibleAfter({ ...current, total: 10 }, false)).toBe(false)
   })
 })

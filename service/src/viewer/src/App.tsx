@@ -42,6 +42,7 @@ export function App() {
           view={share.view()}
           turns={share.displayTurns()}
           lastTextId={share.lastTextId()}
+          hasAfter={share.hasAfter()}
           loadingPage={share.loadingPage()}
           scrollDirection={share.scrollDirection()}
           onLoadPrevious={() => void share.loadPreviousPage()}

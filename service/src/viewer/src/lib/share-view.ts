@@ -25,6 +25,15 @@ export function hasAfter(view: ShareView) {
   return (view.ranges.at(-1)?.end ?? 0) < view.total
 }
 
+/**
+ * Rendering view of `hasAfter`. While a live append is following the tail,
+ * the new total is visible before its next page has loaded; treating that gap
+ * as real would briefly flip the running turn out of its running state.
+ */
+export function hasVisibleAfter(view: ShareView, followingTail: boolean) {
+  return !followingTail && hasAfter(view)
+}
+
 /** True when at least one adjacent pair of loaded ranges has a gap. */
 export function hasUnloadedGaps(view: ShareView) {
   return view.ranges.some((range, index) => {
