@@ -112,10 +112,11 @@ do not prompt again. `/unshare` does not reset that consent.
 
 `/share` and `/share md` create or reuse separate shares. Creating one does
 not create the other. Both use the same fixed TTL, expiry, revocation, cache
-purge, and cleanup behavior. Markdown shares contain user/assistant text,
-attachment names, one-line tool summaries, and shell commands; thinking,
-tool input/output, and shell output are stripped on the service before the
-snapshot is stored.
+purge, and cleanup behavior. Markdown shares contain user/assistant visible
+text, attachment names, and notices; thinking, tool calls, shell messages, and
+tool/shell output are stripped on the service before the snapshot is stored.
+The header keeps aggregate turns/messages/tools counts from the source
+session.
 
 ## Configuration
 
@@ -200,10 +201,11 @@ If you pin an exact version:
 
 A web share contains the session's active context, including tool
 inputs/outputs and shell output. A Markdown share is compacted by the service
-before storage: thinking, tool input/output, and shell output are removed; it
-keeps user/assistant text, attachment names, tool summaries, and shell
-commands. The normalizer replaces project and home paths and strips terminal
-control characters, but it is not a full secret scanner.
+before storage: only user/assistant visible text, attachment names, notices,
+and aggregate header counts remain; thinking, tool calls, tool input/output,
+and shell messages/output are removed. The normalizer replaces project and
+home paths and strips terminal control characters, but it is not a full secret
+scanner.
 
 - Use a private service and HTTPS.
 - Use a separate `SHARE_KEYS` entry per device.

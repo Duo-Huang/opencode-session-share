@@ -36,9 +36,10 @@ import {
   compactSnapshotForMarkdown,
   searchSnapshot,
   stripSessionId,
+  viewStats,
   type ValidShareSnapshot,
 } from "./payload"
-import { renderMarkdown } from "./markdown"
+import { renderMarkdown, type MarkdownStats } from "./markdown"
 import { rateLimit } from "./ratelimit"
 import {
   SYNC_CLOCK_SKEW_MS,
@@ -140,6 +141,36 @@ function isRevoked(id: string, kind: ShareKind) {
 function snapshotForStorage(snapshot: ValidShareSnapshot, kind: ShareKind) {
   const stored = stripSessionId(snapshot)
   return kind === "md" ? compactSnapshotForMarkdown(stored) : stored
+}
+
+function markdownStats(snapshot: ValidShareSnapshot): MarkdownStats {
+  const stats = viewStats(snapshot)
+  return { turns: stats.turns, messages: stats.messages, tools: stats.tools }
+}
+
+function parseMarkdownStats(raw: string | null | undefined): MarkdownStats | undefined {
+  if (!raw) return undefined
+  try {
+    const value = JSON.parse(raw) as Partial<MarkdownStats> | null
+    if (
+      !value ||
+      !Number.isInteger(value.turns) ||
+      !Number.isInteger(value.messages) ||
+      !Number.isInteger(value.tools) ||
+      (value.turns as number) < 0 ||
+      (value.messages as number) < 0 ||
+      (value.tools as number) < 0
+    ) {
+      return undefined
+    }
+    return {
+      turns: value.turns as number,
+      messages: value.messages as number,
+      tools: value.tools as number,
+    }
+  } catch {
+    return undefined
+  }
 }
 
 async function fetchForWarmup(url: string, attempts = 3) {
@@ -458,7 +489,9 @@ app.post("/api/shares", async (c) => {
       : undefined
   const kind = kindInput === undefined ? "web" : parseKind(kindInput)
   if (!kind) return c.json({ error: "invalid_kind" }, 400, noStore())
-  const stored = snapshotForStorage(snapshot as ValidShareSnapshot, kind)
+  const original = snapshot as ValidShareSnapshot
+  const mdStatsJson = kind === "md" ? JSON.stringify(markdownStats(original)) : null
+  const stored = snapshotForStorage(original, kind)
   const storedRaw = JSON.stringify(stored)
   const compressed = gzipSync(Buffer.from(storedRaw), { level: 6 })
   const payloadHash = sha256Hex(storedRaw)
@@ -489,7 +522,7 @@ app.post("/api/shares", async (c) => {
             SET key_id = ?, title = ?, payload = ?, payload_encoding = 'gzip',
                 payload_hash = ?, sync_secret_hash = NULL, sync_public_key = ?,
                 size_bytes = ?, stored_bytes = ?, version = ?, updated_at = ?,
-                last_sync_at = ?, expires_at = ?
+                last_sync_at = ?, expires_at = ?, md_stats = ?
           WHERE id = ?`,
         [
           auth.keyId,
@@ -503,6 +536,7 @@ app.post("/api/shares", async (c) => {
           current,
           current,
           expiresAt,
+          mdStatsJson,
           id,
         ],
       )
@@ -511,8 +545,8 @@ app.post("/api/shares", async (c) => {
         `INSERT INTO shares
           (id, session_key, kind, key_id, title, payload, payload_encoding, payload_hash,
            sync_secret_hash, sync_public_key, size_bytes, stored_bytes, version,
-           created_at, updated_at, last_sync_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'gzip', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           created_at, updated_at, last_sync_at, expires_at, md_stats)
+         VALUES (?, ?, ?, ?, ?, ?, 'gzip', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           id,
           key,
@@ -529,6 +563,7 @@ app.post("/api/shares", async (c) => {
           current,
           current,
           expiresAt,
+          mdStatsJson,
         ],
       )
     }
@@ -632,10 +667,12 @@ app.post("/api/shares/:id/sync", async (c) => {
     return c.json({ error: "invalid_payload" }, 400, noStore())
   }
   const kind = rowKind(row)
-  const stored = snapshotForStorage(parsed.data as ValidShareSnapshot, kind)
+  const original = parsed.data as ValidShareSnapshot
+  const mdStatsJson = kind === "md" ? JSON.stringify(markdownStats(original)) : null
+  const stored = snapshotForStorage(original, kind)
   const storedRaw = JSON.stringify(stored)
   const payloadHash = sha256Hex(storedRaw)
-  if (payloadHash === row.payload_hash) {
+  if (payloadHash === row.payload_hash && (row.md_stats ?? null) === mdStatsJson) {
     return c.json({ ok: true, changed: false }, 200, noStore())
   }
 
@@ -644,13 +681,14 @@ app.post("/api/shares/:id/sync", async (c) => {
   db.run(
     `UPDATE shares
         SET payload = ?, payload_encoding = 'gzip', payload_hash = ?,
-            size_bytes = ?, stored_bytes = ?, updated_at = ?, last_sync_at = ?
+            size_bytes = ?, stored_bytes = ?, md_stats = ?, updated_at = ?, last_sync_at = ?
       WHERE id = ? AND revoked_at IS NULL`,
     [
       new Uint8Array(compressed),
       payloadHash,
       Buffer.byteLength(storedRaw),
       compressed.byteLength,
+      mdStatsJson,
       current,
       current,
       id,
@@ -902,6 +940,7 @@ app.get("/s/:file{[A-Za-z0-9_-]+\\.md}", async (c) => {
     id,
     updatedAt: row.updated_at,
     publicBaseUrl: config.publicBaseUrl,
+    stats: parseMarkdownStats(row.md_stats) ?? markdownStats(snapshot),
   })
   return c.body(markdown, 200, {
     ...publicApiHeaders(config.edgeCache),

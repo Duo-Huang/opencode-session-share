@@ -1,23 +1,21 @@
 import type { ShareAssistantPart, ShareMessage } from "../../../shared/types"
 import { viewStats, type ValidShareSnapshot } from "./payload"
 
+export type MarkdownStats = {
+  turns: number
+  messages: number
+  tools: number
+}
+
 export type MarkdownMeta = {
   id: string
   updatedAt: number
   publicBaseUrl: string
+  stats?: MarkdownStats
 }
 
 function formatDate(ms: number) {
   return new Date(ms).toISOString()
-}
-
-function formatDuration(ms: number) {
-  if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`
-  const seconds = ms / 1000
-  if (seconds < 60) return `${Math.round(seconds * 10) / 10}s`
-  const minutes = Math.floor(seconds / 60)
-  const rest = Math.round(seconds % 60)
-  return `${minutes}m ${rest}s`
 }
 
 function oneLine(value: string) {
@@ -31,53 +29,14 @@ function inlineCode(value: string, max = 200) {
   return `${ticks}${text}${ticks}`
 }
 
-function codeBlock(value: string, lang = "") {
-  const text = value.replace(/\r\n?/g, "\n").replace(/\n+$/, "")
-  const runs = text.match(/`+/g) ?? []
-  const longest = runs.reduce((max, run) => Math.max(max, run.length), 0)
-  const fence = "`".repeat(Math.max(3, longest + 1))
-  return `${fence}${lang}\n${text}\n${fence}`
-}
-
-function toolHint(input: unknown) {
-  if (typeof input === "string") return oneLine(input).slice(0, 200)
-  if (!input || typeof input !== "object" || Array.isArray(input)) return ""
-  const record = input as Record<string, unknown>
-  for (const key of ["command", "cmd", "filePath", "path", "pattern", "query", "url", "description"]) {
-    const value = record[key]
-    if (typeof value === "string" && value.trim()) return oneLine(value).slice(0, 200)
-  }
-  return ""
-}
-
-function toolLine(part: Extract<ShareAssistantPart, { type: "tool" }>) {
-  const hint = toolHint(part.input)
-  const duration = part.durationMs !== undefined ? ` · ${formatDuration(part.durationMs)}` : ""
-  return `- ${inlineCode(part.name)}${hint ? ` ${inlineCode(hint)}` : ""} · ${part.status}${duration}`
-}
-
 function renderAssistant(parts: ShareAssistantPart[]) {
   const blocks: string[] = []
-  const tools: string[] = []
-  const flushTools = () => {
-    if (!tools.length) return
-    blocks.push(tools.join("\n"))
-    tools.length = 0
-  }
-
   for (const part of parts) {
-    if (part.type === "text") {
-      flushTools()
-      if (part.text.trim()) blocks.push(part.text.trim())
-      continue
-    }
-    if (part.type === "tool") {
-      tools.push(toolLine(part))
-    }
-    // Reasoning parts are intentionally never rendered. Markdown shares are
-    // compacted before storage, so this is defense in depth.
+    // Tool and reasoning parts are not rendered. Markdown shares are
+    // compacted before storage, so this is defense in depth for older rows.
+    if (part.type !== "text") continue
+    if (part.text.trim()) blocks.push(part.text.trim())
   }
-  flushTools()
   return blocks
 }
 
@@ -102,13 +61,8 @@ function renderMessage(message: ShareMessage) {
     return ["## Assistant", ...blocks].join("\n\n")
   }
 
-  if (message.role === "shell") {
-    return [
-      "## Shell",
-      codeBlock(message.command, "bash"),
-      `Status: ${message.status}`,
-    ].join("\n\n")
-  }
+  // Shell messages are not part of the clean Markdown transcript.
+  if (message.role === "shell") return null
 
   const heading =
     message.kind === "compaction" ? "## Compaction notice" : "## System notice"
@@ -116,7 +70,7 @@ function renderMessage(message: ShareMessage) {
 }
 
 export function renderMarkdown(snapshot: ValidShareSnapshot, meta: MarkdownMeta) {
-  const stats = viewStats(snapshot)
+  const stats = meta.stats ?? viewStats(snapshot)
   const quotes = [
     `> Source: OpenCode ${oneLine(snapshot.source.version)}`,
     `> Link: ${meta.publicBaseUrl}/s/${meta.id}.md`,
@@ -135,7 +89,7 @@ export function renderMarkdown(snapshot: ValidShareSnapshot, meta: MarkdownMeta)
 
   if (snapshot.privacy?.detailsOmitted) {
     quotes.push(
-      "> Note: Thinking, tool details, and shell output are omitted from this Markdown share.",
+      "> Note: Thinking, tool calls, and shell output are omitted from this Markdown share.",
     )
   }
   if (snapshot.privacy?.bodyTruncated) {
