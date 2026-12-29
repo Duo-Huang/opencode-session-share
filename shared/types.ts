@@ -1,3 +1,5 @@
+export type ShareKind = "web" | "md"
+
 export type ModelRef = {
   providerID: string
   id: string

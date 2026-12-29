@@ -6,7 +6,10 @@ export const SessionShareRpc = Rpc.define({
     prepareShare: {
       input: {
         type: "object",
-        properties: { sessionID: { type: "string" } },
+        properties: {
+          sessionID: { type: "string" },
+          kind: { type: "string", enum: ["web", "md"] },
+        },
         required: ["sessionID"],
         additionalProperties: false,
       },
@@ -41,6 +44,7 @@ export const SessionShareRpc = Rpc.define({
         properties: {
           sessionID: { type: "string" },
           consent: { type: "boolean" },
+          kind: { type: "string", enum: ["web", "md"] },
         },
         required: ["sessionID"],
         additionalProperties: false,
@@ -59,7 +63,10 @@ export const SessionShareRpc = Rpc.define({
     unshare: {
       input: {
         type: "object",
-        properties: { sessionID: { type: "string" } },
+        properties: {
+          sessionID: { type: "string" },
+          kind: { type: "string", enum: ["web", "md"] },
+        },
         required: ["sessionID"],
         additionalProperties: false,
       },

@@ -70,7 +70,7 @@ Point the local OpenCode config at the plugin directory:
 }
 ```
 
-Run `/reload` in the TUI, then test `/share` and `/unshare`.
+Run `/reload` in the TUI, then test `/share`, `/share md`, and `/unshare`.
 
 ## Release process
 

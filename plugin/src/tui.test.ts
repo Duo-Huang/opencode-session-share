@@ -74,7 +74,15 @@ const context = {
         },
         async share(input: unknown, options?: unknown) {
           rpcCalls.push({ method: "share", input, options })
-          return { id: "share_1", url: "https://example.test/s/share_1", expiresAt: Date.now() + 1000 }
+          const kind = (input as { kind?: string }).kind
+          return {
+            id: "share_1",
+            url:
+              kind === "md"
+                ? "https://example.test/s/share_1.md"
+                : "https://example.test/s/share_1",
+            expiresAt: Date.now() + 1000,
+          }
         },
         async unshare(input: unknown, options?: unknown) {
           rpcCalls.push({ method: "unshare", input, options })
@@ -100,19 +108,27 @@ beforeEach(() => {
 })
 
 describe("TUI share commands", () => {
-  test("confirms the public link, copies the URL and toasts", async () => {
+  test("confirms the public web link, copies the URL and toasts", async () => {
     ;(plugin as any).setup(context)
     const share = commands.find((command) => command.id === "opencode-session-share.share")
-    expect(share?.slash).toEqual({ name: "share" })
-    expect(share?.title).toBe("Share session via public link")
+    expect(share?.slash).toEqual({ name: "share", arguments: true })
+    expect(share?.title).toBe("Share session via public link or Markdown")
     expect(share?.description).toBe(
-      "Create or reuse a link anyone on the internet can open",
+      "Create or reuse a web or Markdown link anyone on the internet can open",
     )
     await share!.run()
 
-    expect(rpcCalls.map((call) => [call.method, call.options])).toEqual([
-      ["prepareShare", { location: { directory: "/work/session" } }],
-      ["share", { location: { directory: "/work/session" } }],
+    expect(rpcCalls.map((call) => [call.method, call.input, call.options])).toEqual([
+      [
+        "prepareShare",
+        { sessionID: "ses_test", kind: "web" },
+        { location: { directory: "/work/session" } },
+      ],
+      [
+        "share",
+        { sessionID: "ses_test", kind: "web", consent: true },
+        { location: { directory: "/work/session" } },
+      ],
     ])
     expect(confirmCalls).toEqual([
       {
@@ -125,6 +141,36 @@ describe("TUI share commands", () => {
     expect(toasts).toEqual([
       { message: "Share URL copied to clipboard!", variant: "success" },
     ])
+  })
+
+  test("shares a clean Markdown link with /share md", async () => {
+    ;(plugin as any).setup(context)
+    const share = commands.find((command) => command.id === "opencode-session-share.share")
+    await share!.run("md")
+
+    expect(rpcCalls.map((call) => [call.method, call.input])).toEqual([
+      ["prepareShare", { sessionID: "ses_test", kind: "md" }],
+      ["share", { sessionID: "ses_test", kind: "md", consent: true }],
+    ])
+    expect(confirmCalls[0]?.message).toBe(
+      "Anyone on the internet with the link can read this session as Markdown, including user and assistant messages, tool summaries, and shell commands. Thinking, tool input/output, and shell output are omitted.",
+    )
+    expect(toasts).toEqual([
+      { message: "Markdown URL copied to clipboard!", variant: "success" },
+    ])
+  })
+
+  test("accepts explicit /share web and rejects unknown kinds", async () => {
+    ;(plugin as any).setup(context)
+    const share = commands.find((command) => command.id === "opencode-session-share.share")
+    await share!.run(" WEB ")
+    expect(rpcCalls[0]?.input).toEqual({ sessionID: "ses_test", kind: "web" })
+
+    rpcCalls = []
+    toasts = []
+    await share!.run("pdf")
+    expect(rpcCalls).toEqual([])
+    expect(toasts).toEqual([{ message: "Usage: /share [web|md]", variant: "warning" }])
   })
 
   test("falls back to the current location when session location is unavailable", async () => {
@@ -228,18 +274,50 @@ describe("TUI share commands", () => {
     }
   })
 
-  test("unshares with the success toast", async () => {
+  test("unshares with the success toast and optional kind", async () => {
     ;(plugin as any).setup(context)
     const unshare = commands.find((command) => command.id === "opencode-session-share.unshare")
-    expect(unshare?.slash).toEqual({ name: "unshare" })
+    expect(unshare?.slash).toEqual({ name: "unshare", arguments: true })
     expect(unshare?.title).toBe("Revoke public share link")
-    expect(unshare?.description).toBe("Revoke the public link and stop syncing this session")
+    expect(unshare?.description).toBe(
+      "Revoke web or Markdown share links and stop syncing this session",
+    )
     await unshare!.run()
-    expect(rpcCalls.map((call) => [call.method, call.options])).toEqual([
-      ["unshare", { location: { directory: "/work/session" } }],
+    expect(rpcCalls.map((call) => [call.method, call.input, call.options])).toEqual([
+      [
+        "unshare",
+        { sessionID: "ses_test" },
+        { location: { directory: "/work/session" } },
+      ],
     ])
     expect(toasts).toEqual([
       { message: "Session unshared successfully", variant: "success" },
     ])
+
+    rpcCalls = []
+    toasts = []
+    await unshare!.run("md")
+    expect(rpcCalls.map((call) => call.input)).toEqual([
+      { sessionID: "ses_test", kind: "md" },
+    ])
+    expect(toasts).toEqual([
+      { message: "Markdown share revoked successfully", variant: "success" },
+    ])
+
+    rpcCalls = []
+    toasts = []
+    await unshare!.run("web")
+    expect(rpcCalls.map((call) => call.input)).toEqual([
+      { sessionID: "ses_test", kind: "web" },
+    ])
+    expect(toasts).toEqual([
+      { message: "Web share revoked successfully", variant: "success" },
+    ])
+
+    rpcCalls = []
+    toasts = []
+    await unshare!.run("both")
+    expect(rpcCalls).toEqual([])
+    expect(toasts).toEqual([{ message: "Usage: /unshare [web|md]", variant: "warning" }])
   })
 })

@@ -1,5 +1,6 @@
 import { z } from "zod"
 import type {
+  ShareAssistantPart,
   ShareIndexItem,
   SharePageInfo,
   SharePrivacy,
@@ -261,6 +262,60 @@ export function compactSnapshotForView(snapshot: ValidShareSnapshot): CompactVie
     privacy: buildPrivacy(snapshot, flags),
     detailsOmitted: flags.details,
     bodyTruncated: flags.body,
+  }
+}
+
+/**
+ * Markdown shares are stored clean: user/assistant text and one-line tool
+ * summaries only. Thinking parts and tool/shell output are stripped before
+ * the snapshot reaches SQLite or any public endpoint.
+ */
+export function compactSnapshotForMarkdown(snapshot: ValidShareSnapshot): ValidShareSnapshot {
+  const flags = { details: false, body: snapshot.privacy?.bodyTruncated === true }
+  const messages = snapshot.messages.map((message) => {
+    if (message.role === "assistant") {
+      const content: ShareAssistantPart[] = []
+      for (const part of message.content) {
+        if (part.type === "text") {
+          if (markedTruncated(part.text)) flags.body = true
+          content.push(part)
+          continue
+        }
+        flags.details = true
+        if (part.type === "reasoning") continue
+        content.push({
+          type: "tool",
+          name: part.name,
+          status: part.status,
+          input: summarizeToolInput(part.input),
+          ...(part.durationMs !== undefined ? { durationMs: part.durationMs } : {}),
+        })
+      }
+      return { ...message, content }
+    }
+    if (message.role === "shell") {
+      if (message.output !== undefined) flags.details = true
+      if (markedTruncated(message.command)) flags.body = true
+      return {
+        role: "shell" as const,
+        time: message.time,
+        command: message.command,
+        status: message.status,
+      }
+    }
+    if (message.role === "notice") {
+      if (markedTruncated(message.text)) flags.body = true
+      return message
+    }
+    if (message.role === "user" && markedTruncated(message.text)) {
+      flags.body = true
+    }
+    return message
+  })
+  return {
+    ...snapshot,
+    privacy: buildPrivacy(snapshot, flags),
+    messages,
   }
 }
 
