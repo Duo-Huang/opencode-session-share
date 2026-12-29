@@ -58,7 +58,11 @@ export function registerLiveRoutes(app: Hono) {
             return
           }
           const row = findById(id)
-          if (!row || row.revoked_at || row.expires_at <= Date.now() || !row.payload) {
+          if (!row || row.kind !== "web") {
+            ws.close(4404, "not found")
+            return
+          }
+          if (row.revoked_at || row.expires_at <= Date.now() || !row.payload) {
             ws.close(4410, "revoked or expired")
             return
           }

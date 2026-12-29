@@ -9,6 +9,7 @@ import type {
   PublicLiveUpdate,
   PublicMessagePage,
   PublicShareResponse,
+  ShareKind,
 } from "../../../shared/types"
 import { config } from "./config"
 import { authenticate } from "./auth"
@@ -19,6 +20,7 @@ import {
   deleteOldTombstones,
   expireShare,
   findActiveBySessionKey,
+  findActiveSharesBySessionKey,
   findAnyActiveBySessionKey,
   findById,
   randomShareId,
@@ -31,10 +33,12 @@ import {
   buildLiveView,
   buildPageView,
   buildShareView,
+  compactSnapshotForMarkdown,
   searchSnapshot,
   stripSessionId,
   type ValidShareSnapshot,
 } from "./payload"
+import { renderMarkdown } from "./markdown"
 import { rateLimit } from "./ratelimit"
 import {
   SYNC_CLOCK_SKEW_MS,
@@ -66,7 +70,7 @@ const app = new Hono()
 const SHARE_API_VERSION = "3"
 const viewerDir = join(import.meta.dir, "../../dist/viewer")
 const viewerIndex = join(viewerDir, "index.html")
-const revokedIds = new Map<string, number>()
+const revokedIds = new Map<string, { expiresAt: number; kind: ShareKind }>()
 const usedNonces = new Map<string, number>()
 
 let viewerHtmlCache: string | undefined
@@ -105,12 +109,37 @@ function publicUrl(id: string) {
   return `${config.publicBaseUrl}/s/${id}`
 }
 
+function markdownUrl(id: string) {
+  return `${config.publicBaseUrl}/s/${id}.md`
+}
+
+function shareUrl(id: string, kind: ShareKind) {
+  return kind === "md" ? markdownUrl(id) : publicUrl(id)
+}
+
 function apiUrl(id: string) {
   return `${config.publicBaseUrl}/api/public/shares/${id}`
 }
 
-function cacheUrls(id: string) {
-  return [apiUrl(id), publicUrl(id)]
+function cacheUrls(id: string, kind: ShareKind) {
+  return kind === "md" ? [markdownUrl(id)] : [apiUrl(id), publicUrl(id)]
+}
+
+function parseKind(value: unknown): ShareKind | undefined {
+  return value === "web" || value === "md" ? value : undefined
+}
+
+function rowKind(row: Pick<ShareRow, "kind">): ShareKind {
+  return row.kind === "md" ? "md" : "web"
+}
+
+function isRevoked(id: string, kind: ShareKind) {
+  return revokedIds.get(id)?.kind === kind
+}
+
+function snapshotForStorage(snapshot: ValidShareSnapshot, kind: ShareKind) {
+  const stored = stripSessionId(snapshot)
+  return kind === "md" ? compactSnapshotForMarkdown(stored) : stored
 }
 
 async function fetchForWarmup(url: string, attempts = 3) {
@@ -132,8 +161,13 @@ async function fetchForWarmup(url: string, attempts = 3) {
   }
 }
 
-async function warmCache(id: string) {
-  const urls = config.edgeCache ? [publicUrl(id), apiUrl(id)] : [publicUrl(id)]
+async function warmCache(id: string, kind: ShareKind = "web") {
+  const urls =
+    kind === "md"
+      ? [markdownUrl(id)]
+      : config.edgeCache
+        ? [publicUrl(id), apiUrl(id)]
+        : [publicUrl(id)]
   await Promise.allSettled(urls.map(fetchForWarmup))
 }
 
@@ -256,12 +290,13 @@ async function revokeShare(id: string) {
   if (!row) return { revoked: false, id, cachePurge: "skipped" as const }
   if (row.revoked_at) return { revoked: false, id, cachePurge: "skipped" as const }
 
-  revokedIds.set(id, now())
+  const kind = rowKind(row)
+  revokedIds.set(id, { expiresAt: now(), kind })
   expireShare(id, now())
   checkpoint()
-  revokeLive(id)
+  if (kind === "web") revokeLive(id)
 
-  const purge = await purgeNow(cacheUrls(id))
+  const purge = await purgeNow(cacheUrls(id, kind))
   const cachePurge = purge === "ok" ? "ok" : purge === "disabled" ? "disabled" : "queued"
   return { revoked: true, id, cachePurge }
 }
@@ -319,6 +354,7 @@ app.get("/robots.txt", (c) => {
 app.use("/api/*", async (c, next) => {
   await next()
   c.header("x-share-api-version", SHARE_API_VERSION)
+  c.header("x-share-capabilities", "markdown")
 })
 
 app.get("/healthz", (c) => {
@@ -346,14 +382,17 @@ app.get("/api/shares/by-session/:sessionID", async (c) => {
   }
 
   const sessionID = c.req.param("sessionID")
+  const kindParam = c.req.query("kind")
+  const kind = kindParam === undefined ? "web" : parseKind(kindParam)
+  if (!kind) return c.json({ error: "invalid_kind" }, 400, noStore())
   const key = sessionKey(sessionID)
-  const active = findActiveBySessionKey(key)
+  const active = findActiveBySessionKey(key, kind)
   if (active) {
     return c.json(
       {
         share: {
           id: active.id,
-          url: publicUrl(active.id),
+          url: shareUrl(active.id, kind),
           expiresAt: active.expires_at,
           updatedAt: active.updated_at,
         },
@@ -363,7 +402,7 @@ app.get("/api/shares/by-session/:sessionID", async (c) => {
     )
   }
 
-  const stale = findAnyActiveBySessionKey(key)
+  const stale = findAnyActiveBySessionKey(key, kind)
   if (stale && stale.expires_at <= now()) await revokeShare(stale.id)
   return c.json({ share: null }, 200, noStore())
 })
@@ -413,7 +452,13 @@ app.post("/api/shares", async (c) => {
   if (!snapshot.session.id) {
     return c.json({ error: "invalid_payload", issues: [{ path: "session.id", message: "Required" }] }, 400, noStore())
   }
-  const stored = stripSessionId(snapshot as ValidShareSnapshot)
+  const kindInput =
+    body && typeof body === "object" && "kind" in body
+      ? (body as { kind?: unknown }).kind
+      : undefined
+  const kind = kindInput === undefined ? "web" : parseKind(kindInput)
+  if (!kind) return c.json({ error: "invalid_kind" }, 400, noStore())
+  const stored = snapshotForStorage(snapshot as ValidShareSnapshot, kind)
   const storedRaw = JSON.stringify(stored)
   const compressed = gzipSync(Buffer.from(storedRaw), { level: 6 })
   const payloadHash = sha256Hex(storedRaw)
@@ -429,10 +474,10 @@ app.post("/api/shares", async (c) => {
     return c.json({ error: "storage_full" }, 507, noStore())
   }
 
-  const stale = findAnyActiveBySessionKey(key)
+  const stale = findAnyActiveBySessionKey(key, kind)
   if (stale && stale.expires_at <= current) await revokeShare(stale.id)
 
-  const existing = findActiveBySessionKey(key)
+  const existing = findActiveBySessionKey(key, kind)
   const id = existing?.id ?? randomShareId()
   const version = (existing?.version ?? 0) + 1
   const compressedBytes = new Uint8Array(compressed)
@@ -464,13 +509,14 @@ app.post("/api/shares", async (c) => {
     } else {
       db.run(
         `INSERT INTO shares
-          (id, session_key, key_id, title, payload, payload_encoding, payload_hash,
+          (id, session_key, kind, key_id, title, payload, payload_encoding, payload_hash,
            sync_secret_hash, sync_public_key, size_bytes, stored_bytes, version,
            created_at, updated_at, last_sync_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, 'gzip', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, 'gzip', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           id,
           key,
+          kind,
           auth.keyId,
           stored.title,
           compressedBytes,
@@ -488,20 +534,20 @@ app.post("/api/shares", async (c) => {
     }
   })()
 
-  broadcastUpdate(id, livePayload(stored, id, current, expiresAt))
+  if (kind === "web") broadcastUpdate(id, livePayload(stored, id, current, expiresAt))
   if (existing) {
     void (async () => {
-      const purged = await purgeNow(cacheUrls(id))
-      if (purged === "ok" || purged === "disabled") await warmCache(id)
+      const purged = await purgeNow(cacheUrls(id, kind))
+      if (purged === "ok" || purged === "disabled") await warmCache(id, kind)
     })()
   } else {
-    void warmCache(id)
+    void warmCache(id, kind)
   }
 
   return c.json(
     {
       id,
-      url: publicUrl(id),
+      url: shareUrl(id, kind),
       updated: !!existing,
       version,
       expiresAt,
@@ -585,7 +631,8 @@ app.post("/api/shares/:id/sync", async (c) => {
   if (!parsed.data.session.id) {
     return c.json({ error: "invalid_payload" }, 400, noStore())
   }
-  const stored = stripSessionId(parsed.data as ValidShareSnapshot)
+  const kind = rowKind(row)
+  const stored = snapshotForStorage(parsed.data as ValidShareSnapshot, kind)
   const storedRaw = JSON.stringify(stored)
   const payloadHash = sha256Hex(storedRaw)
   if (payloadHash === row.payload_hash) {
@@ -609,7 +656,9 @@ app.post("/api/shares/:id/sync", async (c) => {
       id,
     ],
   )
-  broadcastUpdate(id, livePayload(stored as ValidShareSnapshot, id, current, row.expires_at))
+  if (kind === "web") {
+    broadcastUpdate(id, livePayload(stored as ValidShareSnapshot, id, current, row.expires_at))
+  }
   return c.json({ ok: true, changed: true }, 200, noStore())
 })
 
@@ -620,7 +669,7 @@ app.post("/api/shares/revoke", async (c) => {
     return c.json({ error: "rate_limited" }, 429, noStore())
   }
 
-  let body: { sessionID?: unknown }
+  let body: { sessionID?: unknown; kind?: unknown }
   try {
     body = await c.req.json()
   } catch {
@@ -629,12 +678,35 @@ app.post("/api/shares/revoke", async (c) => {
   if (typeof body.sessionID !== "string" || !body.sessionID) {
     return c.json({ error: "invalid_session" }, 400, noStore())
   }
+  const kind = body.kind === undefined ? undefined : parseKind(body.kind)
+  if (body.kind !== undefined && !kind) {
+    return c.json({ error: "invalid_kind" }, 400, noStore())
+  }
 
   const key = sessionKey(body.sessionID)
-  const row = findAnyActiveBySessionKey(key)
-  if (!row) return c.json({ revoked: false }, 200, noStore())
-  const result = await revokeShare(row.id)
-  return c.json(result, 200, noStore())
+  const rows = kind
+    ? [findAnyActiveBySessionKey(key, kind)].filter((row): row is ShareRow => row !== null)
+    : findActiveSharesBySessionKey(key)
+  if (!rows.length) return c.json({ revoked: false }, 200, noStore())
+  const results = []
+  for (const row of rows) results.push(await revokeShare(row.id))
+  if (results.length === 1) return c.json(results[0], 200, noStore())
+  const cachePurge = results.some((result) => result.cachePurge === "queued")
+    ? "queued"
+    : results.some((result) => result.cachePurge === "ok")
+      ? "ok"
+      : results.some((result) => result.cachePurge === "disabled")
+        ? "disabled"
+        : "skipped"
+  return c.json(
+    {
+      revoked: results.some((result) => result.revoked),
+      revokedCount: results.filter((result) => result.revoked).length,
+      cachePurge,
+    },
+    200,
+    noStore(),
+  )
 })
 
 app.delete("/api/shares/:id", async (c) => {
@@ -650,14 +722,14 @@ app.delete("/api/shares/:id", async (c) => {
 app.get("/api/public/shares/:id", async (c) => {
   const id = c.req.param("id")
   if (!/^[A-Za-z0-9_-]{16,64}$/.test(id)) return c.json({ error: "not_found" }, 404, noStore())
-  if (revokedIds.has(id)) return c.json({ error: "gone" }, 410, goneHeaders())
+  if (isRevoked(id, "web")) return c.json({ error: "gone" }, 410, goneHeaders())
 
   if (!rateLimit(`public:${clientIp(c)}`, 120, 60_000)) {
     return c.json({ error: "rate_limited" }, 429, noStore())
   }
 
   const row = findById(id)
-  if (!row) return c.json({ error: "not_found" }, 404, noStore())
+  if (!row || rowKind(row) !== "web") return c.json({ error: "not_found" }, 404, noStore())
   if (row.revoked_at || row.expires_at <= now()) {
     if (!row.revoked_at) await revokeShare(id)
     return c.json({ error: "gone" }, 410, goneHeaders())
@@ -674,13 +746,13 @@ app.get("/api/public/shares/:id", async (c) => {
 app.get("/api/public/shares/:id/status", async (c) => {
   const id = c.req.param("id")
   if (!/^[A-Za-z0-9_-]{16,64}$/.test(id)) return c.json({ error: "not_found" }, 404, noStore())
-  if (revokedIds.has(id)) return c.json({ error: "gone" }, 410, goneHeaders())
+  if (isRevoked(id, "web")) return c.json({ error: "gone" }, 410, goneHeaders())
   if (!rateLimit(`public-status:${clientIp(c)}`, 120, 60_000)) {
     return c.json({ error: "rate_limited" }, 429, noStore())
   }
 
   const row = findById(id)
-  if (!row) return c.json({ error: "not_found" }, 404, noStore())
+  if (!row || rowKind(row) !== "web") return c.json({ error: "not_found" }, 404, noStore())
   if (row.revoked_at || row.expires_at <= now()) {
     if (!row.revoked_at) await revokeShare(id)
     return c.json({ error: "gone" }, 410, goneHeaders())
@@ -699,13 +771,13 @@ app.get("/api/public/shares/:id/status", async (c) => {
 app.get("/api/public/shares/:id/messages", async (c) => {
   const id = c.req.param("id")
   if (!/^[A-Za-z0-9_-]{16,64}$/.test(id)) return c.json({ error: "not_found" }, 404, noStore())
-  if (revokedIds.has(id)) return c.json({ error: "gone" }, 410, goneHeaders())
+  if (isRevoked(id, "web")) return c.json({ error: "gone" }, 410, goneHeaders())
   if (!rateLimit(`public:${clientIp(c)}`, 120, 60_000)) {
     return c.json({ error: "rate_limited" }, 429, noStore())
   }
 
   const row = findById(id)
-  if (!row) return c.json({ error: "not_found" }, 404, noStore())
+  if (!row || rowKind(row) !== "web") return c.json({ error: "not_found" }, 404, noStore())
   if (row.revoked_at || row.expires_at <= now()) {
     if (!row.revoked_at) await revokeShare(id)
     return c.json({ error: "gone" }, 410, goneHeaders())
@@ -736,13 +808,13 @@ app.get("/api/public/shares/:id/messages", async (c) => {
 app.get("/api/public/shares/:id/search", async (c) => {
   const id = c.req.param("id")
   if (!/^[A-Za-z0-9_-]{16,64}$/.test(id)) return c.json({ error: "not_found" }, 404, noStore())
-  if (revokedIds.has(id)) return c.json({ error: "gone" }, 410, goneHeaders())
+  if (isRevoked(id, "web")) return c.json({ error: "gone" }, 410, goneHeaders())
   if (!rateLimit(`public-search:${clientIp(c)}`, 120, 60_000)) {
     return c.json({ error: "rate_limited" }, 429, noStore())
   }
 
   const row = findById(id)
-  if (!row) return c.json({ error: "not_found" }, 404, noStore())
+  if (!row || rowKind(row) !== "web") return c.json({ error: "not_found" }, 404, noStore())
   if (row.revoked_at || row.expires_at <= now()) {
     if (!row.revoked_at) await revokeShare(id)
     return c.json({ error: "gone" }, 410, goneHeaders())
@@ -768,14 +840,14 @@ app.get("/api/public/shares/:id/search", async (c) => {
 app.get("/api/public/shares/:id/parts/:messageIndex/:partIndex", async (c) => {
   const id = c.req.param("id")
   if (!/^[A-Za-z0-9_-]{16,64}$/.test(id)) return c.json({ error: "not_found" }, 404, noStore())
-  if (revokedIds.has(id)) return c.json({ error: "gone" }, 410, goneHeaders())
+  if (isRevoked(id, "web")) return c.json({ error: "gone" }, 410, goneHeaders())
 
   if (!rateLimit(`public:${clientIp(c)}`, 120, 60_000)) {
     return c.json({ error: "rate_limited" }, 429, noStore())
   }
 
   const row = findById(id)
-  if (!row) return c.json({ error: "not_found" }, 404, noStore())
+  if (!row || rowKind(row) !== "web") return c.json({ error: "not_found" }, 404, noStore())
   if (row.revoked_at || row.expires_at <= now()) {
     if (!row.revoked_at) await revokeShare(id)
     return c.json({ error: "gone" }, 410, goneHeaders())
@@ -806,9 +878,42 @@ app.get("/api/public/shares/:id/parts/:messageIndex/:partIndex", async (c) => {
   return c.json({ part }, 200, publicApiHeaders(config.edgeCache))
 })
 
+app.get("/s/:file{[A-Za-z0-9_-]+\\.md}", async (c) => {
+  const file = c.req.param("file") ?? ""
+  const id = file.slice(0, -3)
+  if (!/^[A-Za-z0-9_-]{16,64}$/.test(id)) return c.text("Not found\n", 404, noStore())
+  if (isRevoked(id, "md")) return c.text("Share unavailable\n", 410, goneHeaders())
+  if (!rateLimit(`public:${clientIp(c)}`, 120, 60_000)) {
+    return c.text("Rate limited\n", 429, noStore())
+  }
+
+  const row = findById(id)
+  if (!row || rowKind(row) !== "md") return c.text("Not found\n", 404, noStore())
+  if (row.revoked_at || row.expires_at <= now()) {
+    if (!row.revoked_at) await revokeShare(id)
+    return c.text("Share unavailable\n", 410, goneHeaders())
+  }
+  const snapshot = readSnapshot(row)
+  if (!snapshot) return c.text("Internal server error\n", 500, noStore())
+  if (config.trackViews) {
+    db.run("UPDATE shares SET last_sync_at = last_sync_at WHERE id = ?", [id])
+  }
+  const markdown = renderMarkdown(snapshot, {
+    id,
+    updatedAt: row.updated_at,
+    publicBaseUrl: config.publicBaseUrl,
+  })
+  return c.body(markdown, 200, {
+    ...publicApiHeaders(config.edgeCache),
+    "content-type": "text/markdown; charset=utf-8",
+  })
+})
+
 app.get("/s/:id", (c) => {
   const id = c.req.param("id")
   if (!/^[A-Za-z0-9_-]{16,64}$/.test(id)) return c.html(notFoundPage(), 404, goneHeaders())
+  const row = findById(id)
+  if (row && rowKind(row) === "md") return c.html(notFoundPage(), 404, goneHeaders())
   // The shell is generic and safe to cache. The API and WebSocket enforce
   // revocation, so a cached shell can still show the revoked state.
   try {
@@ -837,6 +942,8 @@ app.onError((error, c) => {
 
 registerLiveRoutes(app)
 
+export { app }
+
 export function startServer() {
   const server = Bun.serve({
     port: config.port,
@@ -861,8 +968,8 @@ export function startServer() {
           await revokeShare(row.id)
           console.log("share expired", row.id)
         }
-        for (const [id, at] of revokedIds) {
-          if (at < current - config.tombstoneMs) revokedIds.delete(id)
+        for (const [id, entry] of revokedIds) {
+          if (entry.expiresAt < current - config.tombstoneMs) revokedIds.delete(id)
         }
         for (const [key, at] of usedNonces) {
           if (at < current) usedNonces.delete(key)

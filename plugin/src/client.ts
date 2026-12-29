@@ -6,7 +6,7 @@ import {
   sign,
 } from "node:crypto"
 import { gzipSync } from "node:zlib"
-import type { ShareSnapshot } from "./types"
+import type { ShareKind, ShareSnapshot } from "./types"
 
 export type PluginOptions = {
   endpoint?: string
@@ -132,15 +132,33 @@ async function request(
   return response
 }
 
+function capabilities(response: Response) {
+  return new Set(
+    (response.headers.get("x-share-capabilities") ?? "")
+      .split(",")
+      .map((value) => value.trim())
+      .filter(Boolean),
+  )
+}
+
+function requireCapability(response: Response, capability: string) {
+  if (!capabilities(response).has(capability)) {
+    throw new Error(`session-share: service does not support ${capability} shares`)
+  }
+}
+
 export async function prepareShare(
   sessionID: string,
   options: PluginOptions = {},
+  kind: ShareKind = "web",
 ): Promise<ShareMeta | null> {
+  const query = kind === "md" ? "?kind=md" : ""
   const response = await request(
-    `/api/shares/by-session/${encodeURIComponent(sessionID)}`,
+    `/api/shares/by-session/${encodeURIComponent(sessionID)}${query}`,
     {},
     options,
   )
+  if (kind === "md") requireCapability(response, "markdown")
   const data = (await response.json()) as { share: ShareMeta | null }
   return data.share
 }
@@ -149,17 +167,23 @@ export async function createShare(
   snapshot: ShareSnapshot,
   publicKey: string,
   options: PluginOptions = {},
+  kind: ShareKind = "web",
 ): Promise<CreateResult> {
   const response = await request(
     "/api/shares",
     {
       method: "POST",
       headers: { "content-encoding": "gzip" },
-      body: gzipJson({ snapshot, publicKey }),
+      body: gzipJson({ snapshot, publicKey, ...(kind === "md" ? { kind } : {}) }),
     },
     options,
   )
-  return (await response.json()) as CreateResult
+  if (kind === "md") requireCapability(response, "markdown")
+  const result = (await response.json()) as CreateResult
+  if (kind === "md" && !result.url.endsWith(".md")) {
+    throw new Error("session-share: service returned a non-Markdown share URL")
+  }
+  return result
 }
 
 export async function syncShare(
@@ -200,12 +224,19 @@ export async function syncShare(
   return (await response.json()) as { ok: boolean; changed: boolean }
 }
 
-export async function revokeBySession(sessionID: string, options: PluginOptions = {}) {
+export async function revokeBySession(
+  sessionID: string,
+  options: PluginOptions = {},
+  kind?: ShareKind,
+) {
+  // Older services ignore `kind` and would revoke the web share instead.
+  // Check capability first so an md-only request cannot affect a web share.
+  if (kind === "md") await prepareShare(sessionID, options, "md")
   const response = await request(
     "/api/shares/revoke",
     {
       method: "POST",
-      body: JSON.stringify({ sessionID }),
+      body: JSON.stringify({ sessionID, ...(kind ? { kind } : {}) }),
     },
     options,
   )

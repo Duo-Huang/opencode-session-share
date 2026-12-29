@@ -25,16 +25,20 @@ import {
   shareKey,
   SHARE_PREFIX,
 } from "./storage"
+import type { ShareKind } from "./types"
 
 type StoredShare = ShareMeta & {
   privateKey: string
   directory: string
+  /** Missing on legacy local records created before Markdown shares. */
+  kind?: ShareKind
   /** Base URL of the service that owns this share. */
   endpoint?: string
 }
 
 type ShareState = StoredShare & {
   sessionID: string
+  kind: ShareKind
   storageKey: string
   timer?: ReturnType<typeof setTimeout>
   dirty: boolean
@@ -47,6 +51,7 @@ type StoredShareItem = {
   key: string
   sessionID: string
   directory: string
+  kind: ShareKind
   stored: StoredShare
 }
 
@@ -107,6 +112,10 @@ export default Plugin.define({
     let stopped = false
     let catchUpRunning = false
 
+    const stateKey = (sessionID: string, kind: ShareKind) => `${sessionID}:${kind}`
+    const statesForSession = (sessionID: string) =>
+      [...shares.values()].filter((state) => state.sessionID === sessionID)
+
     const configuredEndpoint = () => {
       try {
         return normalizeEndpoint(endpoint(pluginOptions))
@@ -128,6 +137,7 @@ export default Plugin.define({
       ...(state.updatedAt !== undefined ? { updatedAt: state.updatedAt } : {}),
       privateKey: state.privateKey,
       directory: state.directory,
+      kind: state.kind,
       ...(state.endpoint ? { endpoint: state.endpoint } : {}),
     })
 
@@ -164,7 +174,8 @@ export default Plugin.define({
             key: entry.key,
             sessionID: parsed.sessionID,
             directory: stored.directory ?? parsed.directory,
-            stored: stored as StoredShare,
+            kind: parsed.kind,
+            stored: { ...(stored as StoredShare), kind: parsed.kind },
           })
         }
         if (!page.next || page.next === after) break
@@ -184,21 +195,24 @@ export default Plugin.define({
 
     const findStoredShare = async (
       sessionID: string,
+      kind: ShareKind,
     ): Promise<StoredShareItem | undefined> => {
       const current = configuredEndpoint()
       if (!current) return undefined
-      const state = shares.get(sessionID)
+      const state = shares.get(stateKey(sessionID, kind))
       if (state) {
         return {
           key: state.storageKey,
           sessionID,
           directory: state.directory,
+          kind,
           stored: toStored(state),
         }
       }
       return (await scanStoredShares()).find(
         (item) =>
           item.sessionID === sessionID &&
+          item.kind === kind &&
           sameEndpoint(storedEndpoint(item.stored, current), current),
       )
     }
@@ -233,21 +247,22 @@ export default Plugin.define({
       }
     }
 
-    const stopState = (sessionID: string) => {
-      const state = shares.get(sessionID)
+    const stopState = (sessionID: string, kind: ShareKind) => {
+      const key = stateKey(sessionID, kind)
+      const state = shares.get(key)
       if (!state) return
       if (state.timer) clearTimeout(state.timer)
-      shares.delete(sessionID)
+      shares.delete(key)
     }
 
-    const forgetShare = async (sessionID: string, directory?: string) => {
-      const state = shares.get(sessionID)
+    const forgetShare = async (sessionID: string, kind: ShareKind, directory?: string) => {
+      const state = shares.get(stateKey(sessionID, kind))
       const endpoint = state ? storedEndpoint(state, configuredEndpoint()) : configuredEndpoint()
       const key =
         state?.storageKey ??
-        shareKey(endpoint, directory ?? ctx.location.directory, sessionID)
-      stopState(sessionID)
-      busySessions.delete(sessionID)
+        shareKey(endpoint, directory ?? ctx.location.directory, sessionID, kind)
+      stopState(sessionID, kind)
+      if (!statesForSession(sessionID).length) busySessions.delete(sessionID)
       try {
         await ctx.storage.remove(key)
       } catch (error) {
@@ -255,8 +270,9 @@ export default Plugin.define({
       }
     }
 
-    const flush = async (sessionID: string) => {
-      const state = shares.get(sessionID)
+    const flush = async (sessionID: string, kind: ShareKind) => {
+      const key = stateKey(sessionID, kind)
+      const state = shares.get(key)
       if (!state || stopped) return
       if (state.syncing) {
         state.dirty = true
@@ -275,7 +291,7 @@ export default Plugin.define({
         )
         await syncShare(state.id, state.privateKey, snapshot, pluginOptions)
         if (marker !== undefined) {
-          const current = shares.get(sessionID)
+          const current = shares.get(key)
           if (current) current.lastSyncedMarker = marker
         }
       } catch (error) {
@@ -288,37 +304,45 @@ export default Plugin.define({
           status === 409 ||
           status === 410
         ) {
-          await forgetShare(sessionID, state.directory)
+          await forgetShare(sessionID, kind, state.directory)
           return
         }
         console.warn("session-share sync failed", {
           sessionID,
+          kind,
           error: error instanceof Error ? error.message : String(error),
         })
-        const current = shares.get(sessionID)
+        const current = shares.get(key)
         if (current && !stopped) {
-          current.timer = setTimeout(() => void flush(sessionID), 3000)
+          current.timer = setTimeout(() => void flush(sessionID, kind), 3000)
           current.timer.unref?.()
         }
       } finally {
         state.syncing = false
         if (!stopped && state.dirty) {
           state.dirty = false
-          void flush(sessionID)
+          void flush(sessionID, kind)
         }
       }
     }
 
-    const schedule = (sessionID: string, immediate = false) => {
-      const state = shares.get(sessionID)
+    const schedule = (sessionID: string, kind: ShareKind, immediate = false) => {
+      const key = stateKey(sessionID, kind)
+      const state = shares.get(key)
       if (!state || stopped) return
       if (immediate) {
-        void flush(sessionID)
+        void flush(sessionID, kind)
         return
       }
       if (state.timer) return
-      state.timer = setTimeout(() => void flush(sessionID), 1000)
+      state.timer = setTimeout(() => void flush(sessionID, kind), 1000)
       state.timer.unref?.()
+    }
+
+    const scheduleSession = (sessionID: string, immediate = false) => {
+      for (const state of statesForSession(sessionID)) {
+        schedule(sessionID, state.kind, immediate)
+      }
     }
 
     // Safety net for a missed or half-open OpenCode event stream. Normal
@@ -328,23 +352,26 @@ export default Plugin.define({
       if (stopped || catchUpRunning) return
       catchUpRunning = true
       try {
-        for (const [sessionID, state] of [...shares]) {
+        for (const state of [...shares.values()]) {
           if (stopped) return
-          if (shares.get(sessionID) !== state) continue
+          const sessionID = state.sessionID
+          const key = stateKey(sessionID, state.kind)
+          if (shares.get(key) !== state) continue
           if (state.expiresAt <= Date.now() || state.syncing || state.timer) continue
 
           const info = await ctx.session.get({ sessionID }).catch(() => undefined)
-          if (stopped || !info || shares.get(sessionID) !== state) continue
+          if (stopped || !info || shares.get(key) !== state) continue
 
           const time = sessionTime(info)
           const marker = sessionMarker(time)
           if (needsCatchUp(state.lastSyncedMarker, marker)) {
             console.info("session-share catch-up", {
               sessionID,
+              kind: state.kind,
               marker,
               lastSyncedMarker: state.lastSyncedMarker,
             })
-            schedule(sessionID, true)
+            schedule(sessionID, state.kind, true)
           }
         }
       } finally {
@@ -355,6 +382,7 @@ export default Plugin.define({
     const rememberShare = async (
       sessionID: string,
       share: StoredShare,
+      kind: ShareKind,
       previousKey?: string,
     ) => {
       const current = configuredEndpoint()
@@ -362,15 +390,18 @@ export default Plugin.define({
       const endpoint = normalizeEndpoint(existing || current)
       const stored: StoredShare = {
         ...rest,
+        kind,
         ...(endpoint ? { endpoint } : {}),
       }
-      const storageKey = shareKey(endpoint, stored.directory, sessionID)
-      const previous = shares.get(sessionID)
+      const storageKey = shareKey(endpoint, stored.directory, sessionID, kind)
+      const key = stateKey(sessionID, kind)
+      const previous = shares.get(key)
 
       await ctx.storage.set(storageKey, stored)
 
-      // Drop a legacy key only for the same server. Another endpoint's share
-      // must stay in storage so switching back can still reuse it.
+      // Drop a legacy key only for the same server and kind. Another
+      // endpoint's or another kind's share must stay in storage so switching
+      // back can still reuse it.
       if (previousKey && previousKey !== storageKey) {
         await ctx.storage.remove(previousKey).catch(() => {})
       } else if (
@@ -382,8 +413,9 @@ export default Plugin.define({
       }
 
       if (previous?.timer) clearTimeout(previous.timer)
-      shares.set(sessionID, {
+      shares.set(key, {
         ...stored,
+        kind,
         sessionID,
         storageKey,
         dirty: false,
@@ -393,64 +425,93 @@ export default Plugin.define({
       })
     }
 
-    const unshare = async (sessionID: string) => {
-      const state = shares.get(sessionID)
-      const found = state
-        ? {
-            key: state.storageKey,
-            directory: state.directory,
-            stored: toStored(state),
-          }
-        : await findStoredShare(sessionID)
-      const directory = state?.directory ?? found?.directory ?? ctx.location.directory
-      const endpoint = state ? storedEndpoint(state, configuredEndpoint()) : configuredEndpoint()
-      const key =
-        state?.storageKey ??
-        found?.key ??
-        shareKey(endpoint, directory, sessionID)
-      stopState(sessionID)
-      busySessions.delete(sessionID)
+    const unshare = async (sessionID: string, kind?: ShareKind) => {
+      const kinds: ShareKind[] = kind ? [kind] : ["web", "md"]
+      const saved: {
+        kind: ShareKind
+        found?: { key: string; directory: string; stored: StoredShare }
+        directory: string
+        key: string
+      }[] = []
+
+      for (const targetKind of kinds) {
+        const state = shares.get(stateKey(sessionID, targetKind))
+        const found = state
+          ? {
+              key: state.storageKey,
+              directory: state.directory,
+              stored: toStored(state),
+            }
+          : await findStoredShare(sessionID, targetKind)
+        const directory = state?.directory ?? found?.directory ?? ctx.location.directory
+        const endpoint = state ? storedEndpoint(state, configuredEndpoint()) : configuredEndpoint()
+        const key =
+          state?.storageKey ??
+          found?.key ??
+          shareKey(endpoint, directory, sessionID, targetKind)
+        saved.push({ kind: targetKind, found, directory, key })
+        stopState(sessionID, targetKind)
+      }
+      if (!statesForSession(sessionID).length) busySessions.delete(sessionID)
 
       try {
-        const result = await revokeBySession(sessionID, pluginOptions)
-        try {
-          await ctx.storage.remove(key)
-        } catch (error) {
-          // The remote share is already revoked. A leftover local key is
-          // harmless and will be dropped the next time it is read.
-          console.warn("session-share: failed to remove local share key", error)
+        const result = await revokeBySession(sessionID, pluginOptions, kind)
+        for (const entry of saved) {
+          try {
+            await ctx.storage.remove(entry.key)
+          } catch (error) {
+            // The remote share is already revoked. A leftover local key is
+            // harmless and will be dropped the next time it is read.
+            console.warn("session-share: failed to remove local share key", error)
+          }
         }
         return { revoked: result.revoked }
       } catch (error) {
         const status = (error as Error & { status?: number }).status
         if (status === 410 || status === 404) {
-          await ctx.storage.remove(key)
+          for (const entry of saved) {
+            try {
+              await ctx.storage.remove(entry.key)
+            } catch {}
+          }
           return { revoked: false }
         }
 
         // Keep the share metadata locally so the user can retry /unshare.
-        if (found && found.stored.expiresAt > Date.now()) {
-          shares.set(sessionID, {
-            ...found.stored,
-            directory,
-            sessionID,
-            storageKey: key,
-            dirty: false,
-            syncing: false,
-          })
+        for (const entry of saved) {
+          if (entry.found && entry.found.stored.expiresAt > Date.now()) {
+            shares.set(stateKey(sessionID, entry.kind), {
+              ...entry.found.stored,
+              kind: entry.kind,
+              directory: entry.directory,
+              sessionID,
+              storageKey: entry.key,
+              dirty: false,
+              syncing: false,
+            })
+          }
         }
         throw error
       }
     }
 
+    const kindFromInput = (value: unknown): ShareKind => {
+      if (value === undefined) return "web"
+      if (value === "web" || value === "md") return value
+      throw new Error("Invalid share kind")
+    }
+
     const registration = await ctx.rpc.register(SessionShareRpc, {
       prepareShare: async (input) => {
-        const { sessionID } = input as { sessionID: string }
-        const found = await findStoredShare(sessionID)
+        const { sessionID } = input as { sessionID: string; kind?: ShareKind }
+        const kind = kindFromInput((input as { kind?: ShareKind }).kind)
+        const found = await findStoredShare(sessionID, kind)
         if (found && found.stored.expiresAt > Date.now()) {
-          if (!shares.has(sessionID)) {
-            shares.set(sessionID, {
+          const key = stateKey(sessionID, kind)
+          if (!shares.has(key)) {
+            shares.set(key, {
               ...found.stored,
+              kind,
               directory: found.directory,
               sessionID,
               storageKey: found.key,
@@ -460,10 +521,10 @@ export default Plugin.define({
           }
           // Existing share: answer from local storage immediately; verify in the
           // background so a remote /unshare eventually clears the stale entry.
-          void prepareShare(sessionID, pluginOptions)
+          void prepareShare(sessionID, pluginOptions, kind)
             .then((existing) => {
-              if (!existing) return forgetShare(sessionID, found.directory)
-              const state = shares.get(sessionID)
+              if (!existing) return forgetShare(sessionID, kind, found.directory)
+              const state = shares.get(key)
               if (state && (state.url !== existing.url || state.expiresAt !== existing.expiresAt)) {
                 state.url = existing.url
                 state.expiresAt = existing.expiresAt
@@ -473,7 +534,7 @@ export default Plugin.define({
             .catch(() => {})
           // /share is an explicit user action: refresh the page with the current
           // session snapshot once. This is not a periodic background sync.
-          schedule(sessionID, true)
+          schedule(sessionID, kind, true)
           return {
             consentRequired: false,
             share: {
@@ -484,7 +545,7 @@ export default Plugin.define({
           }
         }
 
-        const existing = await prepareShare(sessionID, pluginOptions)
+        const existing = await prepareShare(sessionID, pluginOptions, kind)
         const consent = (await ctx.storage.get(SHARE_CONSENT_KEY)) === true
         if (existing && found) {
           // The local private key is still available. Refresh the fixed expiry
@@ -493,10 +554,12 @@ export default Plugin.define({
             sessionID,
             {
               ...found.stored,
+              kind,
               directory: found.directory,
               url: existing.url,
               expiresAt: existing.expiresAt,
             },
+            kind,
             found.key,
           )
           return { consentRequired: false, share: existing }
@@ -506,21 +569,28 @@ export default Plugin.define({
         return { consentRequired: !consent, share: null }
       },
       share: async (input) => {
-        const { sessionID, consent } = input as { sessionID: string; consent?: boolean }
-        const existing = await prepareShare(sessionID, pluginOptions)
-        const found = await findStoredShare(sessionID)
+        const { sessionID, consent } = input as {
+          sessionID: string
+          consent?: boolean
+          kind?: ShareKind
+        }
+        const kind = kindFromInput((input as { kind?: ShareKind }).kind)
+        const existing = await prepareShare(sessionID, pluginOptions, kind)
+        const found = await findStoredShare(sessionID, kind)
         if (existing && found) {
           await rememberShare(
             sessionID,
             {
               ...found.stored,
+              kind,
               directory: found.directory,
               url: existing.url,
               expiresAt: existing.expiresAt,
             },
+            kind,
             found.key,
           )
-          schedule(sessionID, true)
+          schedule(sessionID, kind, true)
           return {
             id: existing.id,
             url: existing.url,
@@ -542,17 +612,18 @@ export default Plugin.define({
         }
         const compacted = compactForUpload(snapshot, pluginOptions.uploadBudget)
         const keyPair = generateShareKeyPair()
-        const result = await createShare(compacted, keyPair.publicKey, pluginOptions)
+        const result = await createShare(compacted, keyPair.publicKey, pluginOptions, kind)
         const stored: StoredShare = {
           id: result.id,
           url: result.url,
           expiresAt: result.expiresAt,
           privateKey: keyPair.privateKey,
           directory: sessionDirectory,
+          kind,
           endpoint: configuredEndpoint() || undefined,
         }
-        await rememberShare(sessionID, stored)
-        const state = shares.get(sessionID)
+        await rememberShare(sessionID, stored, kind)
+        const state = shares.get(stateKey(sessionID, kind))
         if (state && marker !== undefined) state.lastSyncedMarker = marker
 
         // The initial upload is bounded for latency. If it was compacted, upload
@@ -560,14 +631,18 @@ export default Plugin.define({
         // periodic background sync. Re-sync when the service supports the
         // running flag so the first snapshot can show live activity.
         if (compacted !== snapshot || busySessions.get(sessionID) === true) {
-          schedule(sessionID, true)
+          schedule(sessionID, kind, true)
         }
 
         return { id: result.id, url: result.url, expiresAt: result.expiresAt }
       },
       unshare: async (input) => {
-        const { sessionID } = input as { sessionID: string }
-        return unshare(sessionID)
+        const { sessionID } = input as { sessionID: string; kind?: ShareKind }
+        const rawKind = (input as { kind?: ShareKind }).kind
+        if (rawKind !== undefined && rawKind !== "web" && rawKind !== "md") {
+          throw new Error("Invalid share kind")
+        }
+        return unshare(sessionID, rawKind)
       },
     })
 
@@ -587,13 +662,16 @@ export default Plugin.define({
 
         // Migrate legacy directory-only keys to endpoint-scoped keys so two
         // servers can keep independent shares for the same session.
-        const storageKey = shareKey(endpoint, item.directory, item.sessionID)
+        const kind = item.kind
+        const stored: StoredShare = { ...item.stored, kind }
+        const storageKey = shareKey(endpoint, item.directory, item.sessionID, kind)
         if (storageKey !== item.key) {
-          await ctx.storage.set(storageKey, item.stored)
+          await ctx.storage.set(storageKey, stored)
           await ctx.storage.remove(item.key).catch(() => {})
         }
-        shares.set(item.sessionID, {
-          ...item.stored,
+        shares.set(stateKey(item.sessionID, kind), {
+          ...stored,
+          kind,
           directory: item.directory,
           sessionID: item.sessionID,
           storageKey,
@@ -609,18 +687,19 @@ export default Plugin.define({
     // execution.started. Read the persisted busy marker instead of inferring
     // the state from incomplete messages.
     const hydrateRunning = async () => {
+      const sessionIDs = [...new Set([...shares.values()].map((state) => state.sessionID))]
       await Promise.all(
-        [...shares.keys()].map(async (sessionID) => {
+        sessionIDs.map(async (sessionID) => {
           const info = await ctx.session.get({ sessionID }).catch(() => undefined)
           const running = persistedRunning(sessionTime(info))
           if (running === true) {
             busySessions.set(sessionID, true)
-            schedule(sessionID, true)
+            scheduleSession(sessionID, true)
           } else if (running === false) {
             // Correct a share that was last uploaded while a turn was running
             // but has since gone idle.
             busySessions.delete(sessionID)
-            schedule(sessionID, true)
+            scheduleSession(sessionID, true)
           }
         }),
       )
@@ -643,30 +722,34 @@ export default Plugin.define({
 
             const running = executionRunning(event.type)
             if (running !== undefined) {
+              const states = statesForSession(sessionID)
               // Keep true entries for unshared sessions so a share created
               // mid-turn inherits them; drop false entries so the map does not
               // grow with every session that has ever run.
-              if (running || shares.has(sessionID)) busySessions.set(sessionID, running)
+              if (running || states.length) busySessions.set(sessionID, running)
               else busySessions.delete(sessionID)
 
-              const state = shares.get(sessionID)
-              if (state) {
-                state.lastEventAt = Date.now()
-                schedule(sessionID, true)
+              const now = Date.now()
+              for (const state of states) {
+                state.lastEventAt = now
+                schedule(sessionID, state.kind, true)
               }
               continue
             }
 
             if (event.type === "session.deleted") {
               busySessions.delete(sessionID)
-              if (shares.has(sessionID)) void unshare(sessionID).catch(() => {})
+              if (statesForSession(sessionID).length) void unshare(sessionID).catch(() => {})
               continue
             }
 
-            const state = shares.get(sessionID)
-            if (!state) continue
-            state.lastEventAt = Date.now()
-            schedule(sessionID, event.type === "session.idle")
+            const states = statesForSession(sessionID)
+            if (!states.length) continue
+            const now = Date.now()
+            for (const state of states) {
+              state.lastEventAt = now
+              schedule(sessionID, state.kind, event.type === "session.idle")
+            }
           }
         } catch (error) {
           if (!controller.signal.aborted) console.warn("session-share event stream ended", error)
@@ -678,8 +761,10 @@ export default Plugin.define({
         // One-time catch-up after reconnect for shares that were active shortly
         // before the disconnect. The maintenance timer handles idle shares.
         const cutoff = Date.now() - 10 * 60_000
-        for (const [sessionID, state] of shares) {
-          if (state.lastEventAt && state.lastEventAt >= cutoff) schedule(sessionID)
+        for (const state of shares.values()) {
+          if (state.lastEventAt && state.lastEventAt >= cutoff) {
+            schedule(state.sessionID, state.kind)
+          }
         }
       }
     })()
@@ -689,8 +774,10 @@ export default Plugin.define({
     // event stream cannot leave a share stale until the next plugin reload.
     const maintenanceTimer = setInterval(() => {
       const current = Date.now()
-      for (const [sessionID, state] of shares) {
-        if (state.expiresAt <= current) void forgetShare(sessionID, state.directory)
+      for (const state of [...shares.values()]) {
+        if (state.expiresAt <= current) {
+          void forgetShare(state.sessionID, state.kind, state.directory)
+        }
       }
       void catchUp()
     }, 60_000)
@@ -700,7 +787,7 @@ export default Plugin.define({
       stopped = true
       controller.abort()
       clearInterval(maintenanceTimer)
-      for (const sessionID of [...shares.keys()]) stopState(sessionID)
+      for (const state of [...shares.values()]) stopState(state.sessionID, state.kind)
       await registration.dispose()
     }
   },

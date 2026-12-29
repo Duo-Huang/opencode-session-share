@@ -5,6 +5,8 @@ import type { ShareSnapshot } from "./types"
 import {
   createShare,
   generateShareKeyPair,
+  prepareShare,
+  revokeBySession,
   syncShare,
   type PluginOptions,
 } from "./client"
@@ -64,9 +66,121 @@ describe("plugin HTTP client", () => {
     const headers = new Headers(captured?.init.headers)
     expect(headers.get("content-encoding")).toBe("gzip")
     expect(headers.get("authorization")).toBe(`Bearer ${options.key}`)
-    const body = bodyJson(captured!.init)
+    const body = bodyJson(captured!.init) as ReturnType<typeof bodyJson> & { kind?: string }
     expect(body.snapshot.title).toBe("Test")
     expect(body.publicKey).toBe(pair.publicKey)
+    expect(body.kind).toBeUndefined()
+  })
+
+  test("createShare sends kind=md and checks the service capability", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      captured = { url: String(input), init: init ?? {} }
+      return new Response(
+        JSON.stringify({
+          id: "md_1",
+          url: "https://example.test/s/md_1.md",
+          updated: false,
+          expiresAt: 1,
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-share-capabilities": "markdown",
+          },
+        },
+      )
+    }) as typeof fetch
+
+    const pair = generateShareKeyPair()
+    const result = await createShare(snapshot, pair.publicKey, options, "md")
+    expect(result.url).toBe("https://example.test/s/md_1.md")
+    const body = bodyJson(captured!.init) as ReturnType<typeof bodyJson> & { kind?: string }
+    expect(body.kind).toBe("md")
+  })
+
+  test("requires markdown capability before treating a share as Markdown", async () => {
+    const pair = generateShareKeyPair()
+    await expect(createShare(snapshot, pair.publicKey, options, "md")).rejects.toThrow(
+      /does not support markdown shares/,
+    )
+  })
+
+  test("rejects a Markdown create whose URL is not .md", async () => {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          id: "md_1",
+          url: "https://example.test/s/md_1",
+          updated: false,
+          expiresAt: 1,
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-share-capabilities": "markdown",
+          },
+        },
+      )) as unknown as typeof fetch
+
+    const pair = generateShareKeyPair()
+    await expect(createShare(snapshot, pair.publicKey, options, "md")).rejects.toThrow(
+      /non-Markdown share URL/,
+    )
+  })
+
+  test("prepareShare requests kind=md and checks the capability", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      captured = { url: String(input), init: {} }
+      return new Response(JSON.stringify({ share: null }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "x-share-capabilities": "markdown",
+        },
+      })
+    }) as typeof fetch
+    await expect(prepareShare("ses_1", options, "md")).resolves.toBeNull()
+    expect(captured?.url).toBe(
+      "https://example.test/api/shares/by-session/ses_1?kind=md",
+    )
+  })
+
+  test("revokeBySession md checks capability before revoking", async () => {
+    const requests: string[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      requests.push(String(input))
+      return new Response(JSON.stringify({ revoked: true }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "x-share-capabilities": "markdown",
+        },
+      })
+    }) as typeof fetch
+
+    await revokeBySession("ses_1", options, "md")
+    expect(requests).toEqual([
+      "https://example.test/api/shares/by-session/ses_1?kind=md",
+      "https://example.test/api/shares/revoke",
+    ])
+  })
+
+  test("revokeBySession md does not call revoke on an old service", async () => {
+    const requests: string[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      requests.push(String(input))
+      return new Response(JSON.stringify({ share: null }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }) as typeof fetch
+
+    await expect(revokeBySession("ses_1", options, "md")).rejects.toThrow(
+      /does not support markdown shares/,
+    )
+    expect(requests).toHaveLength(1)
   })
 
   test("syncShare signs the body and does not send the API key or secret", async () => {

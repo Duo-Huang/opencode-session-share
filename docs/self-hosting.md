@@ -45,7 +45,7 @@ Or use the published image:
 docker compose -f compose.ghcr.yml up -d
 ```
 
-Set `SHARE_VERSION=v0.3.10` in `.env` to pin the image.
+Set `SHARE_VERSION=v0.3.11` in `.env` to pin the image.
 
 Plugin-only releases (`plugin-vX.Y.Z`) do not change the service image, so
 there is nothing to bump here. Full and service-only releases publish a new
@@ -134,7 +134,7 @@ service works normally and public API responses use `no-store`.
 If you use Cloudflare caching:
 
 - bypass `/api/shares*` and `/stream`;
-- cache `/s/*`, `/assets/*`, and `/api/public/shares/*`;
+- cache `/s/*` (including `/s/<id>.md` Markdown shares), `/assets/*`, and `/api/public/shares/*`;
 - configure a token with Zone → Cache Purge → Purge;
 - set `CF_ZONE_ID` and `CF_CACHE_PURGE_TOKEN`.
 
@@ -149,8 +149,12 @@ The SQLite database is stored in the `opencode-session-share-data` volume
 - Keep the volume across container recreation.
 - Back up the volume if you need to preserve shares.
 - Default TTL is 1 day from creation. Live syncs never extend it.
-- `/unshare` clears the server-side payload, closes live connections, and
-  purges the edge cache when configured.
+- Web and Markdown shares are separate rows (`kind = web | md`) with
+  independent IDs, TTLs, and sync keys. Markdown payloads are compacted before
+  storage: thinking, tool input/output, and shell output are not stored.
+- `/unshare` clears all active server-side payloads for the session and
+  `/unshare web` / `/unshare md` clear one kind, closes web live connections,
+  and purges the matching edge cache URLs when configured.
 - Expiry uses the same cleanup path as `/unshare`.
 - Revoked metadata is deleted after `SHARE_TOMBSTONE_DAYS` (default 7).
 
@@ -172,5 +176,8 @@ The SQLite database is stored in the `opencode-session-share-data` volume
 - Share URL points to localhost: set `SHARE_PUBLIC_BASE_URL` to the public URL.
 - `401`/`403` from the plugin: `keyId` or `key` does not match `SHARE_KEYS`.
 - WebSocket does not update: allow `/stream` through the reverse proxy.
-- Share returns `410`: it expired or was revoked; run `/share` again.
+- Share returns `410`: it expired or was revoked; run `/share` or `/share md`
+  again.
+- `service does not support markdown shares`: upgrade the service together with
+  the plugin (v0.3.11 full release).
 - Slow first load: this is expected without edge caching; Cloudflare is optional.

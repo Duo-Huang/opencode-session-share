@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite"
 import { mkdirSync, statSync } from "node:fs"
 import { dirname } from "node:path"
 import { createHmac, randomBytes } from "node:crypto"
+import type { ShareKind } from "../../../shared/types"
 import { config } from "./config"
 
 const dbPath = process.env.SHARE_DB_PATH ?? "/data/shares.db"
@@ -18,6 +19,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS shares (
     id               TEXT PRIMARY KEY,
     session_key      TEXT,
+    kind             TEXT NOT NULL DEFAULT 'web',
     key_id           TEXT NOT NULL,
     title            TEXT,
     payload          BLOB,
@@ -35,14 +37,6 @@ db.exec(`
     revoked_at       INTEGER
   );
 
-  CREATE UNIQUE INDEX IF NOT EXISTS shares_active_session
-    ON shares(session_key)
-    WHERE revoked_at IS NULL AND session_key IS NOT NULL;
-
-  CREATE INDEX IF NOT EXISTS shares_expires
-    ON shares(expires_at)
-    WHERE revoked_at IS NULL AND payload IS NOT NULL;
-
   CREATE TABLE IF NOT EXISTS purge_queue (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     url        TEXT NOT NULL,
@@ -58,10 +52,27 @@ const shareColumns = db.query("PRAGMA table_info(shares)").all() as { name: stri
 if (!shareColumns.some((column) => column.name === "sync_public_key")) {
   db.exec("ALTER TABLE shares ADD COLUMN sync_public_key TEXT")
 }
+if (!shareColumns.some((column) => column.name === "kind")) {
+  db.exec("ALTER TABLE shares ADD COLUMN kind TEXT NOT NULL DEFAULT 'web'")
+}
+
+// Each session can have at most one active share per kind (web or md).
+// Drop the pre-kind index so existing databases can hold both at once.
+db.exec(`
+  DROP INDEX IF EXISTS shares_active_session;
+  CREATE UNIQUE INDEX IF NOT EXISTS shares_active_session_kind
+    ON shares(session_key, kind)
+    WHERE revoked_at IS NULL AND session_key IS NOT NULL;
+
+  CREATE INDEX IF NOT EXISTS shares_expires
+    ON shares(expires_at)
+    WHERE revoked_at IS NULL AND payload IS NOT NULL;
+`)
 
 export type ShareRow = {
   id: string
   session_key: string | null
+  kind: ShareKind
   key_id: string
   title: string | null
   payload: Uint8Array | null
@@ -93,18 +104,28 @@ export function findById(id: string) {
     .get(id) as ShareRow | null
 }
 
-export function findActiveBySessionKey(key: string) {
+export function findActiveBySessionKey(key: string, kind: ShareKind = "web") {
   return db
     .query(
-      "SELECT * FROM shares WHERE session_key = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
+      "SELECT * FROM shares WHERE session_key = ? AND kind = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
     )
-    .get(key, Date.now()) as ShareRow | null
+    .get(key, kind, Date.now()) as ShareRow | null
 }
 
-export function findAnyActiveBySessionKey(key: string) {
+export function findAnyActiveBySessionKey(key: string, kind: ShareKind = "web") {
   return db
-    .query("SELECT * FROM shares WHERE session_key = ? AND revoked_at IS NULL LIMIT 1")
-    .get(key) as ShareRow | null
+    .query(
+      "SELECT * FROM shares WHERE session_key = ? AND kind = ? AND revoked_at IS NULL LIMIT 1",
+    )
+    .get(key, kind) as ShareRow | null
+}
+
+export function findActiveSharesBySessionKey(key: string) {
+  return db
+    .query(
+      "SELECT * FROM shares WHERE session_key = ? AND revoked_at IS NULL ORDER BY created_at DESC",
+    )
+    .all(key) as ShareRow[]
 }
 
 export function expireShare(id: string, now = Date.now()) {

@@ -1,11 +1,11 @@
 # opencode-session-share-plugin
 
-TUI commands for sharing an OpenCode session through a self-hosted [OpenCode Session Share](https://github.com/Duo-Huang/opencode-session-share) service.
+TUI commands for sharing an OpenCode session as a web page or clean Markdown transcript through a self-hosted [OpenCode Session Share](https://github.com/Duo-Huang/opencode-session-share) service.
 
 ## Requirements
 
 - **OpenCode v2 only.** This plugin uses the OpenCode v2 server, TUI, and RPC plugin APIs. Tested with OpenCode v2.6.4.
-- **TUI only.** `/share` and `/unshare` are not available in the Desktop/Web app composer yet.
+- **TUI only.** `/share` and `/unshare` (including `web`/`md` arguments) are not available in the Desktop/Web app composer yet.
 - OpenCode runs plugins with Bun.
 - A running OpenCode Session Share service.
 - A `SHARE_KEYS` entry from that service.
@@ -63,12 +63,14 @@ Then run `/reload`, or `opencode service restart` if the TUI did not pick it up.
 
 `opencode plugin update` updates the installed npm package but does **not** modify `options` in `opencode.jsonc`. Your endpoint, keyId, and key stay as configured.
 
-v0.3.9 sends `/share` and `/unshare` RPCs to the session's OpenCode location, so live events and catch-up stay attached to the right location even when the server default location differs. The 60-second catch-up now reconciles active turns too, not only idle sessions. This is a plugin-only release; it requires service API version 3 and does not change the service image.
+v0.3.11 adds `/share web`, `/share md`, and optional `web`/`md` arguments to `/unshare`. It is a full release: upgrade both the service image and the plugin to use Markdown shares. Web sharing remains compatible with service API version 3; `/share md` requires a service that advertises the `markdown` capability.
+
+v0.3.9 sends `/share` and `/unshare` RPCs to the session's OpenCode location, so live events and catch-up stay attached to the right location even when the server default location differs.
 
 If you pin an exact version:
 
 ```jsonc
-"package": "opencode-session-share-plugin@0.3.9"
+"package": "opencode-session-share-plugin@0.3.11"
 ```
 
 `opencode plugin update` skips it. Change the version manually to upgrade.
@@ -76,12 +78,19 @@ If you pin an exact version:
 ## Commands
 
 ```text
-/share
-/unshare
+/share              # same as /share web
+/share web
+/share md
+/unshare            # revoke all active links for this session
+/unshare web
+/unshare md
 ```
 
-- `/share` creates or reuses a public share link, asks for consent once, and copies the URL. The link expires one day after creation; later messages do not extend it.
-- `/unshare` revokes the public link and clears the local record.
+- `/share` (or `/share web`) creates or reuses a public web link, asks for consent once, and copies the URL.
+- `/share md` creates or reuses a separate clean Markdown link (`.../s/<id>.md`). It does not create or refresh the web link, and vice versa.
+- Markdown shares contain user/assistant text, attachments, tool summaries, and shell commands; thinking, tool input/output, and shell output are omitted by the service before storage.
+- `/unshare` revokes all active links for the session; `/unshare web` and `/unshare md` revoke only that kind. Expiry, cache purge, and cleanup use the same path for both.
+- Links expire one day after creation; later messages do not extend them.
 - Consent is global per OpenCode installation; later sessions do not prompt again. `/unshare` does not reset it. Upgrading from an older consent version prompts once again for the updated public-link warning.
 - If clipboard access fails, the toast includes the URL.
 
@@ -105,9 +114,9 @@ Then point `endpoint` at the same service URL.
 
 ## Privacy
 
-Shares contain the session's active context, including tool inputs/outputs and shell output. The normalizer replaces project and home paths and strips terminal control characters, but it is not a full secret scanner. Use a private service, HTTPS, per-device keys, and a short TTL.
+Web shares contain the session's active context, including tool inputs/outputs and shell output. Markdown shares are compacted on the service before storage to remove thinking, tool input/output, and shell output, but still contain user/assistant text and shell commands. The normalizer replaces project and home paths and strips terminal control characters, but it is not a full secret scanner. Use a private service, HTTPS, per-device keys, and a short TTL.
 
-`/unshare` revokes the server-side share but cannot delete copies already saved by recipients or caches.
+`/unshare` revokes server-side shares but cannot delete copies already saved by recipients or caches.
 
 ## Contributing
 
