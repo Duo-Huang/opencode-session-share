@@ -156,11 +156,14 @@ describe("Markdown shares API", () => {
     expect(markdownResponse.headers.get("cache-control")).toContain("no-store")
     const markdown = await markdownResponse.text()
     expect(markdown).toContain("# Markdown test")
+    expect(markdown).toContain("> Stats: 3 turns · 3 messages · 1 tools")
     expect(markdown).toContain("Original question")
     expect(markdown).toContain("Original answer")
-    expect(markdown).toContain("- `bash` `bun test` · completed · 1.5s")
-    expect(markdown).toContain("git status")
-    expect(markdown).toContain("Thinking, tool details, and shell output are omitted")
+    expect(markdown).toContain("Thinking, tool calls, and shell output are omitted")
+    expect(markdown).not.toContain("- `bash`")
+    expect(markdown).not.toContain("bun test")
+    expect(markdown).not.toContain("git status")
+    expect(markdown).not.toContain("## Shell")
     expect(markdown).not.toContain("SECRET_THINKING")
     expect(markdown).not.toContain("SECRET_TOOL_OUTPUT")
     expect(markdown).not.toContain("SECRET_SHELL_OUTPUT")
@@ -189,15 +192,24 @@ describe("Markdown shares API", () => {
     expect((await app.request(`/s/${md.body.id}`)).status).toBe(404)
     expect((await app.request(`/s/${web.body.id}.md`)).status).toBe(404)
 
-    // Markdown shares are stored compacted, not just hidden by the renderer.
-    const stored = db.query("SELECT payload, payload_encoding FROM shares WHERE id = ?").get(md.body.id) as {
+    // Markdown shares store only rendered content plus displayed header counts.
+    const stored = db.query("SELECT payload, payload_encoding, md_stats FROM shares WHERE id = ?").get(md.body.id) as {
       payload: Uint8Array
       payload_encoding: string
+      md_stats: string | null
     }
     const storedText = gunzipSync(stored.payload).toString("utf8")
     expect(storedText).not.toContain("SECRET_THINKING")
     expect(storedText).not.toContain("SECRET_TOOL_OUTPUT")
     expect(storedText).not.toContain("SECRET_SHELL_OUTPUT")
+    expect(storedText).not.toContain("bun test")
+    expect(storedText).not.toContain("git status")
+    expect(storedText).not.toContain('"tool"')
+    expect(storedText).not.toContain('"shell"')
+    expect(storedText).not.toContain('"reasoning"')
+    const storedSnapshot = JSON.parse(storedText) as { messages: unknown[] }
+    expect(storedSnapshot.messages).toHaveLength(2)
+    expect(JSON.parse(stored.md_stats!)).toEqual({ turns: 3, messages: 3, tools: 1 })
 
     // Revoking only md leaves the web share alive.
     const revokeMd = await app.request("/api/shares/revoke", {
@@ -250,11 +262,36 @@ describe("Markdown shares API", () => {
 
     const mdText = await (await app.request(`/s/${md.body.id}.md`)).text()
     expect(mdText).toContain("# After sync")
+    expect(mdText).toContain("> Stats: 3 turns · 3 messages · 1 tools")
     expect(mdText).toContain("Updated question")
     expect(mdText).toContain("Updated answer")
-    expect(mdText).toContain("- `read` `/repo/file.ts` · completed")
+    expect(mdText).not.toContain("- `read`")
+    expect(mdText).not.toContain("/repo/file.ts")
     expect(mdText).not.toContain("NEW_SECRET_THINKING")
     expect(mdText).not.toContain("NEW_SECRET_OUTPUT")
+
+    // A tool-only change keeps the transcript bytes identical but updates the
+    // displayed header counts through the stored md_stats metadata.
+    const withExtraTool = JSON.parse(JSON.stringify(updated))
+    withExtraTool.messages[1].content.push({
+      type: "tool",
+      name: "shell",
+      status: "completed",
+      input: { command: "npm test" },
+      output: "NEW_SECRET_OUTPUT_2",
+    })
+    const statsSync = await signedSync(md.body.id, md.privateKey, { snapshot: withExtraTool })
+    expect(statsSync.status).toBe(200)
+    expect(await statsSync.json()).toEqual({ ok: true, changed: true })
+    const statsText = await (await app.request(`/s/${md.body.id}.md`)).text()
+    expect(statsText).toContain("> Stats: 3 turns · 3 messages · 2 tools")
+    expect(statsText).not.toContain("npm test")
+    const statsRow = db.query("SELECT md_stats FROM shares WHERE id = ?").get(md.body.id) as {
+      md_stats: string | null
+    }
+    expect(JSON.parse(statsRow.md_stats!)).toEqual({ turns: 3, messages: 3, tools: 2 })
+    const unchanged = await signedSync(md.body.id, md.privateKey, { snapshot: withExtraTool })
+    expect(await unchanged.json()).toEqual({ ok: true, changed: false })
 
     const webPayload = await (await app.request(`/api/public/shares/${web.body.id}`)).json()
     expect(JSON.stringify(webPayload)).not.toContain("Updated answer")
@@ -268,12 +305,14 @@ describe("Markdown shares API", () => {
 
     const response = await app.request(`/s/${md.body.id}.md`)
     expect(response.status).toBe(410)
-    const row = db.query("SELECT payload, revoked_at FROM shares WHERE id = ?").get(md.body.id) as {
+    const row = db.query("SELECT payload, revoked_at, md_stats FROM shares WHERE id = ?").get(md.body.id) as {
       payload: Uint8Array | null
       revoked_at: number | null
+      md_stats: string | null
     }
     expect(row.payload).toBeNull()
     expect(row.revoked_at).not.toBeNull()
+    expect(row.md_stats).toBeNull()
 
     const badCreate = await app.request("/api/shares", {
       method: "POST",

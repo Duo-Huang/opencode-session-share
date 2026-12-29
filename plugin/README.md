@@ -88,7 +88,7 @@ If you pin an exact version:
 
 - `/share` (or `/share web`) creates or reuses a public web link, asks for consent once, and copies the URL.
 - `/share md` creates or reuses a separate clean Markdown link (`.../s/<id>.md`). It does not create or refresh the web link, and vice versa.
-- Markdown shares contain user/assistant text, attachments, tool summaries, and shell commands; thinking, tool input/output, and shell output are omitted by the service before storage.
+- Markdown shares contain user/assistant visible text, attachment names, and notices; thinking, tool calls, shell messages, and tool/shell output are omitted by the service before storage. The header keeps aggregate source turns/messages/tools counts.
 - `/unshare` revokes all active links for the session; `/unshare web` and `/unshare md` revoke only that kind. Expiry, cache purge, and cleanup use the same path for both.
 - Links expire one day after creation; later messages do not extend them.
 - Consent is global per OpenCode installation; later sessions do not prompt again. `/unshare` does not reset it. Upgrading from an older consent version prompts once again for the updated public-link warning.
@@ -114,7 +114,7 @@ Then point `endpoint` at the same service URL.
 
 ## Privacy
 
-Web shares contain the session's active context, including tool inputs/outputs and shell output. Markdown shares are compacted on the service before storage to remove thinking, tool input/output, and shell output, but still contain user/assistant text and shell commands. The normalizer replaces project and home paths and strips terminal control characters, but it is not a full secret scanner. Use a private service, HTTPS, per-device keys, and a short TTL.
+Web shares contain the session's active context, including tool inputs/outputs and shell output. Markdown shares are compacted on the service before storage: only user/assistant visible text, attachment names, notices, and aggregate header counts remain; thinking, tool calls, tool input/output, and shell messages/output are removed. The normalizer replaces project and home paths and strips terminal control characters, but it is not a full secret scanner. Use a private service, HTTPS, per-device keys, and a short TTL.
 
 `/unshare` revokes server-side shares but cannot delete copies already saved by recipients or caches.
 

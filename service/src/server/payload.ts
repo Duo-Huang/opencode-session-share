@@ -266,54 +266,71 @@ export function compactSnapshotForView(snapshot: ValidShareSnapshot): CompactVie
 }
 
 /**
- * Markdown shares are stored clean: user/assistant text and one-line tool
- * summaries only. Thinking parts and tool/shell output are stripped before
- * the snapshot reaches SQLite or any public endpoint.
+ * Markdown shares store only what the Markdown transcript renders: visible
+ * user/assistant text, attachments, and notices. Thinking, tool calls, shell
+ * messages, and non-displayed assistant metadata are stripped before the
+ * snapshot reaches SQLite or any public endpoint.
  */
 export function compactSnapshotForMarkdown(snapshot: ValidShareSnapshot): ValidShareSnapshot {
   const flags = { details: false, body: snapshot.privacy?.bodyTruncated === true }
-  const messages = snapshot.messages.map((message) => {
+  const messages: ValidShareSnapshot["messages"] = []
+
+  for (const message of snapshot.messages) {
+    if (message.role === "user") {
+      if (!message.text.trim() && !message.files?.length) continue
+      if (markedTruncated(message.text)) flags.body = true
+      messages.push(message)
+      continue
+    }
+
     if (message.role === "assistant") {
       const content: ShareAssistantPart[] = []
       for (const part of message.content) {
-        if (part.type === "text") {
-          if (markedTruncated(part.text)) flags.body = true
-          content.push(part)
+        if (part.type !== "text") {
+          flags.details = true
           continue
         }
-        flags.details = true
-        if (part.type === "reasoning") continue
-        content.push({
-          type: "tool",
-          name: part.name,
-          status: part.status,
-          input: summarizeToolInput(part.input),
-          ...(part.durationMs !== undefined ? { durationMs: part.durationMs } : {}),
-        })
+        if (markedTruncated(part.text)) flags.body = true
+        if (part.text.trim()) content.push({ type: "text", text: part.text })
       }
-      return { ...message, content }
-    }
-    if (message.role === "shell") {
-      if (message.output !== undefined) flags.details = true
-      if (markedTruncated(message.command)) flags.body = true
-      return {
-        role: "shell" as const,
+      if (!content.length) continue
+      messages.push({
+        role: "assistant",
         time: message.time,
-        command: message.command,
-        status: message.status,
-      }
+        content,
+      })
+      continue
     }
+
+    if (message.role === "shell") {
+      flags.details = true
+      continue
+    }
+
     if (message.role === "notice") {
       if (markedTruncated(message.text)) flags.body = true
-      return message
+      messages.push(message)
     }
-    if (message.role === "user" && markedTruncated(message.text)) {
-      flags.body = true
-    }
-    return message
-  })
+  }
+
+  // ShareSnapshotSchema requires at least one message. If the source had only
+  // tool/shell/reasoning activity, keep one visible notice rather than a
+  // non-rendered placeholder.
+  if (!messages.length) {
+    messages.push({
+      role: "notice",
+      kind: "system",
+      time: snapshot.createdAt,
+      text: "No visible conversation messages were included in this share.",
+    })
+  }
+
   return {
     ...snapshot,
+    session: {
+      ...(snapshot.session.agent ? { agent: snapshot.session.agent } : {}),
+      ...(snapshot.session.model ? { model: snapshot.session.model } : {}),
+    },
     privacy: buildPrivacy(snapshot, flags),
     messages,
   }

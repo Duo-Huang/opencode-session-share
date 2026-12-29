@@ -45,7 +45,7 @@ Or use the published image:
 docker compose -f compose.ghcr.yml up -d
 ```
 
-Set `SHARE_VERSION=v0.3.11` in `.env` to pin the image.
+Set `SHARE_VERSION=v0.3.12` in `.env` to pin the image.
 
 Plugin-only releases (`plugin-vX.Y.Z`) do not change the service image, so
 there is nothing to bump here. Full and service-only releases publish a new
@@ -151,7 +151,9 @@ The SQLite database is stored in the `opencode-session-share-data` volume
 - Default TTL is 1 day from creation. Live syncs never extend it.
 - Web and Markdown shares are separate rows (`kind = web | md`) with
   independent IDs, TTLs, and sync keys. Markdown payloads are compacted before
-  storage: thinking, tool input/output, and shell output are not stored.
+  storage: only user/assistant visible text, attachment names, notices, and
+  aggregate header counts (`md_stats`) remain; thinking, tool calls, tool
+  input/output, and shell messages/output are not stored.
 - `/unshare` clears all active server-side payloads for the session and
   `/unshare web` / `/unshare md` clear one kind, closes web live connections,
   and purges the matching edge cache URLs when configured.

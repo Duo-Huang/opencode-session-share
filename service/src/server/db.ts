@@ -29,6 +29,7 @@ db.exec(`
     sync_public_key  TEXT,
     size_bytes       INTEGER NOT NULL DEFAULT 0,
     stored_bytes     INTEGER NOT NULL DEFAULT 0,
+    md_stats         TEXT,
     version          INTEGER NOT NULL DEFAULT 1,
     created_at       INTEGER NOT NULL,
     updated_at       INTEGER NOT NULL,
@@ -54,6 +55,9 @@ if (!shareColumns.some((column) => column.name === "sync_public_key")) {
 }
 if (!shareColumns.some((column) => column.name === "kind")) {
   db.exec("ALTER TABLE shares ADD COLUMN kind TEXT NOT NULL DEFAULT 'web'")
+}
+if (!shareColumns.some((column) => column.name === "md_stats")) {
+  db.exec("ALTER TABLE shares ADD COLUMN md_stats TEXT")
 }
 
 // Each session can have at most one active share per kind (web or md).
@@ -82,6 +86,7 @@ export type ShareRow = {
   sync_public_key: string | null
   size_bytes: number
   stored_bytes: number
+  md_stats: string | null
   version: number
   created_at: number
   updated_at: number
@@ -140,6 +145,7 @@ export function expireShare(id: string, now = Date.now()) {
             sync_public_key = NULL,
             size_bytes = 0,
             stored_bytes = 0,
+            md_stats = NULL,
             revoked_at = ?,
             updated_at = ?
       WHERE id = ? AND revoked_at IS NULL`,
